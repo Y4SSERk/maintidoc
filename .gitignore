@@ -221,3 +221,32 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+
+# =============================================================================
+# MaintiDoc-specific ignores
+# =============================================================================
+
+# Docker volumes (local persistence)
+docker/volumes/
+
+# MLflow local artifacts
+mlruns/
+mlartifacts/
+
+# MinIO local data
+minio-data/
+
+# Alembic
+*.pyc
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+Thumbs.db
+.DS_Store
