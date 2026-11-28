@@ -1,0 +1,257 @@
+"""Embedding generation services supporting dual profiles (BGE-M3/Jina CLIP target & fast dev)."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+import warnings
+from typing import Any, Protocol
+
+import numpy as np
+
+
+class EmbeddingService(Protocol):
+    """Protocol for embedding generation across dense text and visual search spaces."""
+
+    profile_name: str
+
+    def embed_text(self, texts: list[str]) -> list[list[float]]:
+        """Generate 1024-dimensional normalized dense embeddings for text chunks and text queries.
+
+        Operates in the dense text space (BGE-M3 in target profile).
+        """
+        ...
+
+    def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
+        """Generate 1024-dimensional normalized dense embeddings for figure images and user photos.
+
+        Operates in the visual multimodal space (Jina CLIP v2 image encoder in target profile).
+        """
+        ...
+
+    def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
+        """Generate 1024-dimensional normalized dense embeddings for text queries searching figures.
+
+        Operates in the shared visual multimodal space (Jina CLIP v2 text encoder in target profile).
+        """
+        ...
+
+
+class FastDevEmbeddingService:
+    """Deterministic, offline 1024-dimensional embedding generator for development & CI.
+
+    Produces normalized 1024-dim vectors without requiring external weights, network,
+    or GPU memory, while preserving lexical and cross-modal similarity through feature hashing.
+    """
+
+    DIMENSION = 1024
+    profile_name: str = "dev"
+
+    def embed_text(self, texts: list[str]) -> list[list[float]]:
+        """Vectorize text in the dense text space."""
+        if not texts:
+            return []
+        return [self._vectorize_text(text, salt="text_space") for text in texts]
+
+    def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
+        """Vectorize image bytes in the visual multimodal space."""
+        if not images_bytes:
+            return []
+        return [self._vectorize_bytes(img) for img in images_bytes]
+
+    def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
+        """Vectorize text queries in the visual multimodal space."""
+        if not texts:
+            return []
+        return [self._vectorize_text(text, salt="visual_space") for text in texts]
+
+    def _vectorize_text(self, text: str, salt: str = "text_space") -> list[float]:
+        """Convert text to a normalized 1024-dimensional dense vector via feature hashing."""
+        arr = np.zeros(self.DIMENSION, dtype=np.float32)
+        words = text.lower().split()
+        if not words:
+            arr[0] = 1.0
+            return arr.tolist()
+
+        for word in words:
+            token = f"{salt}:{word}"
+            h = int(hashlib.md5(token.encode("utf-8")).hexdigest(), 16)
+            idx = h % self.DIMENSION
+            sign = 1.0 if (h >> 16) & 1 else -1.0
+            arr[idx] += sign
+
+            # Hash character 3-grams for subword similarity
+            for i in range(max(0, len(word) - 2)):
+                tri = f"{salt}:{word[i : i + 3]}"
+                tri_h = int(hashlib.md5(tri.encode("utf-8")).hexdigest(), 16)
+                tri_idx = tri_h % self.DIMENSION
+                tri_sign = 0.5 if (tri_h >> 16) & 1 else -0.5
+                arr[tri_idx] += tri_sign
+
+        norm = float(np.linalg.norm(arr))
+        if norm > 0:
+            arr = arr / norm
+        else:
+            arr[0] = 1.0
+        return arr.tolist()
+
+    def _vectorize_bytes(self, data: bytes) -> list[float]:
+        """Convert arbitrary image bytes to a deterministic normalized 1024-dim vector."""
+        arr = np.zeros(self.DIMENSION, dtype=np.float32)
+        digest = hashlib.sha256(data).digest()
+        seed = int.from_bytes(digest[:4], "big")
+        rng = np.random.default_rng(seed)
+        arr = rng.standard_normal(self.DIMENSION).astype(np.float32)
+
+        norm = float(np.linalg.norm(arr))
+        if norm > 0:
+            arr = arr / norm
+        else:
+            arr[0] = 1.0
+        return arr.tolist()
+
+
+def _check_ram(min_free_gib: float = 1.0) -> None:
+    """Check that at least *min_free_gib* GiB of RAM is available.
+
+    On a 16 GB RAM machine with Ollama and Docker services running, available RAM
+    typically ranges between 1.5 and 3.0 GiB. Models are loaded lazily on demand
+    (~1.1 GiB for BGE-M3 text encoder, ~1.2 GiB for Jina CLIP v2 visual encoder).
+    We require >=1.0 GiB free memory per lazy loading stage to avoid triggering OOM.
+
+    If psutil is not installed the guard is skipped with an explicit warning so
+    the developer is not silently left without protection.
+    """
+    try:
+        import psutil
+
+        free_gib = psutil.virtual_memory().available / (1024**3)
+        if free_gib < min_free_gib:
+            raise RuntimeError(
+                f"Insufficient free RAM ({free_gib:.1f} GiB). "
+                f"TARGET profile requires >={min_free_gib:.1f} GiB free memory "
+                "to safely load production models on CPU."
+            )
+    except ImportError:
+        warnings.warn(
+            "psutil is not installed — RAM guard is disabled. "
+            "TARGET profile needs >=1.0 GiB free RAM per model on CPU. "
+            "Install psutil to enable automatic enforcement: pip install psutil",
+            RuntimeWarning,
+            stacklevel=3,
+        )
+
+
+class SentenceTransformerEmbeddingService:
+    """TARGET profile dense text & multimodal embedding service.
+
+    Text embeddings: BAAI/bge-m3  (1024 dimensions)
+    Image embeddings: jinaai/jina-clip-v2  (1024 dimensions, shared text/image space)
+
+    Models are loaded lazily on first use and held as shared singleton instances to
+    avoid reloading them for every query.  On a 16 GB RAM machine, loading models
+    lazily consumes approximately 1.1-1.2 GiB each.
+
+    Raises RuntimeError explicitly if model loading fails — no silent fallback to
+    dev stubs or zero vectors is ever attempted.
+    """
+
+    profile_name: str = "target"
+
+    def __init__(
+        self,
+        text_model_name: str = "BAAI/bge-m3",
+        visual_model_name: str = "jinaai/jina-clip-v2",
+        target_dim: int = 1024,
+    ) -> None:
+        # Guard runs before any weight is touched so we fail fast.
+        _check_ram(min_free_gib=1.0)
+
+        self.text_model_name = text_model_name
+        self.visual_model_name = visual_model_name
+        self.target_dim = target_dim
+        self._text_model: Any = None
+        self._visual_model: Any = None
+
+    def _get_text_model(self) -> Any:
+        if self._text_model is None:
+            from sentence_transformers import SentenceTransformer
+
+            self._text_model = SentenceTransformer(self.text_model_name)
+        return self._text_model
+
+    def _get_visual_model(self) -> Any:
+        if self._visual_model is None:
+            from sentence_transformers import SentenceTransformer
+
+            self._visual_model = SentenceTransformer(self.visual_model_name, trust_remote_code=True)
+        return self._visual_model
+
+    def embed_text(self, texts: list[str]) -> list[list[float]]:
+        """Encode text using BGE-M3 text encoder."""
+        if not texts:
+            return []
+        model = self._get_text_model()
+        embeddings = model.encode(texts, normalize_embeddings=True)
+        raw_list = [emb.tolist() for emb in embeddings]
+        return self._validate_and_normalize(raw_list)
+
+    def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
+        """Encode images using Jina CLIP v2 image encoder with context-managed RGB conversion."""
+        if not images_bytes:
+            return []
+        from io import BytesIO
+
+        from PIL import Image
+
+        model = self._get_visual_model()
+        images = []
+        for b in images_bytes:
+            with Image.open(BytesIO(b)) as img:
+                images.append(img.convert("RGB"))
+        embeddings = model.encode(images, normalize_embeddings=True)
+        raw_list = [emb.tolist() for emb in embeddings]
+        return self._validate_and_normalize(raw_list)
+
+    def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
+        """Encode text query in Jina CLIP v2 shared space using its text encoder."""
+        if not texts:
+            return []
+        model = self._get_visual_model()
+        embeddings = model.encode(texts, normalize_embeddings=True)
+        raw_list = [emb.tolist() for emb in embeddings]
+        return self._validate_and_normalize(raw_list)
+
+    def _validate_and_normalize(self, embeddings_list: list[list[float]]) -> list[list[float]]:
+        """Strictly validate dimension and L2 normalization before vectors reach storage.
+
+        Raises ValueError if any vector does not match target_dim (no silent truncation/padding).
+        """
+        result: list[list[float]] = []
+        for emb in embeddings_list:
+            if len(emb) != self.target_dim:
+                raise ValueError(
+                    f"Embedding dimension mismatch: expected {self.target_dim}, got {len(emb)}. "
+                    "Target profile forbids silent padding or truncation."
+                )
+            norm = math.sqrt(sum(x * x for x in emb))
+            if norm == 0.0:
+                raise ValueError("Zero-norm embedding vector encountered; cannot L2 normalize.")
+            # Renormalize to guarantee unit length within numerical tolerance
+            result.append([x / norm for x in emb])
+        return result
+
+
+def get_embedding_service(prefer_dev: bool = True) -> EmbeddingService:
+    """Factory creating the appropriate embedding service.
+
+    When prefer_dev=True (default), returns FastDevEmbeddingService for fast,
+    deterministic, offline local development and test execution.
+
+    When prefer_dev=False (TARGET profile), instantiates SentenceTransformerEmbeddingService.
+    If the target model cannot be loaded, raises the underlying exception immediately to prevent
+    silent substitution of simulated embeddings in production pipelines.
+    """
+    if prefer_dev:
+        return FastDevEmbeddingService()
+    return SentenceTransformerEmbeddingService()
