@@ -152,3 +152,78 @@ def test_login_session_and_permissions(settings) -> None:
     finally:
         with auth.engine.begin() as conn:
             conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": uid})
+
+
+def test_purge_removes_old_superseded_revision_data_only(settings) -> None:
+    """Scoped to a throwaway document so the developer's real data is never touched."""
+    from minio.deleteobjects import DeleteObject
+
+    from maintidoc.maintenance import purge
+    from maintidoc.storage.minio import MinIOStorageAdapter
+
+    doc = f"IT-PURGE-{uuid.uuid4().hex[:6].upper()}"
+    pipeline = DocumentIngestionPipeline(settings=settings)
+    pg = PostgresStorageAdapter(settings)
+    qdrant = QdrantStorageAdapter(settings)
+    ids = [pipeline.ingest(PDF, document_id=doc, revision=r).revision_id for r in ("A", "B", "C")]
+    try:
+        # C active, B superseded (kept: superseded_revisions_kept=1), A superseded (purged).
+        report = purge(settings, document_ids=[doc], include_tables=False)
+        assert report["revisions"] == 1 and report["elements"] > 100
+        rev_a, rev_b, rev_c = ids
+        assert rev_a and rev_b and rev_c
+        assert pg.count_elements_by_revision(rev_a) == 0
+        assert qdrant.count_revision_points(QdrantStorageAdapter.TEXT_COLLECTION, rev_a) == 0
+        assert pg.count_elements_by_revision(rev_b) > 100
+        assert pg.count_elements_by_revision(rev_c) > 100
+        assert purge(settings, document_ids=[doc], include_tables=False)["revisions"] == 0
+    finally:
+        for rid in ids:
+            if rid:
+                qdrant.delete_revision_everywhere(rid)
+        minio = MinIOStorageAdapter(settings)
+        for prefix in (f"figures/{doc}/", f"originals/{doc}/"):
+            objs = minio.client.list_objects(minio.BUCKET_DOCUMENTS, prefix=prefix, recursive=True)
+            dels = [DeleteObject(o.object_name) for o in objs if o.object_name]
+            if dels:
+                list(minio.client.remove_objects(minio.BUCKET_DOCUMENTS, dels))
+        with pg.engine.begin() as conn:
+            conn.execute(
+                text("UPDATE documents SET active_revision_id = NULL WHERE document_id = :d"),
+                {"d": doc},
+            )
+            conn.execute(text("DELETE FROM documents WHERE document_id = :d"), {"d": doc})
+
+
+def test_failed_logins_are_audited_and_lock_the_account(settings) -> None:
+    auth = AuthService(settings)
+    username = f"lock-{uuid.uuid4().hex[:8]}"
+    with auth.engine.begin() as conn:
+        uid = conn.execute(
+            text(
+                "INSERT INTO users (username, full_name, password_hash, role) "
+                "VALUES (:u, 'Lockout Test', 'x', 'technician') RETURNING id"
+            ),
+            {"u": username},
+        ).scalar_one()
+    try:
+        auth.set_password(username, "the-right-password")
+        for _ in range(settings.login_max_failures):
+            with pytest.raises(AuthError, match="Invalid credentials"):
+                auth.login(username, "wrong-password!")
+        with auth.engine.connect() as conn:
+            failures = conn.execute(
+                text(
+                    "SELECT COUNT(*) FROM audit_log "
+                    "WHERE action = 'LOGIN_FAILED' AND resource_id = :u"
+                ),
+                {"u": username},
+            ).scalar_one()
+        assert failures == settings.login_max_failures
+        # Even the correct password is refused while locked out.
+        with pytest.raises(AuthError, match="Too many failed attempts"):
+            auth.login(username, "the-right-password")
+    finally:
+        with auth.engine.begin() as conn:
+            conn.execute(text("DELETE FROM audit_log WHERE resource_id = :u"), {"u": username})
+            conn.execute(text("DELETE FROM users WHERE id = :u"), {"u": uid})

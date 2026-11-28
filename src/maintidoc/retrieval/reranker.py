@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import MatchType, RetrievedElement
+from maintidoc.inference import MODEL_LOCK
 from maintidoc.storage.postgres import extract_technical_identifiers
 from maintidoc.text_utils import STOPWORDS
 
@@ -150,11 +152,12 @@ class SentenceTransformerRerankerService:
     @property
     def model(self) -> CrossEncoder:
         """Lazy load the CrossEncoder model."""
-        if self._model is None:
-            from sentence_transformers import CrossEncoder
+        with MODEL_LOCK:
+            if self._model is None:
+                from sentence_transformers import CrossEncoder
 
-            self._model = CrossEncoder(self.model_name_or_path)
-        return self._model
+                self._model = CrossEncoder(self.model_name_or_path)
+            return self._model
 
     def rerank(
         self,
@@ -167,7 +170,9 @@ class SentenceTransformerRerankerService:
             return []
 
         pairs = [(query, cand.content_text) for cand in candidates]
-        raw_scores: Any = self.model.predict(pairs)
+        model = self.model
+        with MODEL_LOCK:
+            raw_scores: Any = model.predict(pairs)
 
         scored: list[tuple[float, RetrievedElement]] = []
         for idx, cand in enumerate(candidates):
@@ -272,5 +277,13 @@ def get_reranker_service(
     if use_dev:
         return FastDevRerankerService()
     if checkpoint_path:
-        return FineTunedRerankerService(checkpoint_path=checkpoint_path)
-    return SentenceTransformerRerankerService()
+        return FineTunedRerankerService(
+            checkpoint_path=checkpoint_path, fallback_model=cfg.reranker_model
+        )
+    return _shared_reranker(cfg.reranker_model)
+
+
+@lru_cache(maxsize=2)
+def _shared_reranker(model_name: str) -> SentenceTransformerRerankerService:
+    """One loaded cross-encoder per model name per process."""
+    return SentenceTransformerRerankerService(model_name)

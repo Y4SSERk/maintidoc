@@ -9,12 +9,10 @@ choose them.
 
 from __future__ import annotations
 
-import hashlib
 import logging
 import time
 import uuid
 from contextlib import asynccontextmanager
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -24,15 +22,10 @@ from pydantic import BaseModel, Field
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
-from maintidoc.config import Settings, get_settings
-from maintidoc.mcp.server import MaintenanceMCPService
+from maintidoc.application import Services, ask, build_services
+from maintidoc.config import get_settings
 from maintidoc.observability import METRICS, configure_logging
-from maintidoc.orchestration.graph import WorkflowOrchestrator
-from maintidoc.security.approval import ApprovalManager
-from maintidoc.security.auth import AuthError, AuthService, Principal, audit
-from maintidoc.storage.minio import MinIOStorageAdapter
-from maintidoc.storage.postgres import PostgresStorageAdapter
-from maintidoc.storage.qdrant import QdrantStorageAdapter
+from maintidoc.security.auth import AuthError, Principal
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
@@ -44,36 +37,6 @@ logger = logging.getLogger("maintidoc.api")
 MAX_IMAGES = 3
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp"}
-
-
-@dataclass
-class Services:
-    settings: Settings
-    auth: AuthService
-    postgres: PostgresStorageAdapter
-    qdrant: QdrantStorageAdapter
-    minio: MinIOStorageAdapter
-    approvals: ApprovalManager
-    mcp: MaintenanceMCPService
-    orchestrator: WorkflowOrchestrator
-
-
-def build_services(settings: Settings | None = None) -> Services:
-    """Wire every service once, sharing one PostgreSQL pool."""
-    cfg = settings or get_settings()
-    postgres = PostgresStorageAdapter(cfg)
-    approvals = ApprovalManager(cfg, engine=postgres.engine)
-    mcp_svc = MaintenanceMCPService(cfg, engine=postgres.engine, approval_manager=approvals)
-    return Services(
-        settings=cfg,
-        auth=AuthService(cfg, engine=postgres.engine),
-        postgres=postgres,
-        qdrant=QdrantStorageAdapter(cfg),
-        minio=MinIOStorageAdapter(cfg),
-        approvals=approvals,
-        mcp=mcp_svc,
-        orchestrator=WorkflowOrchestrator(cfg, mcp_service=mcp_svc, approval_manager=approvals),
-    )
 
 
 @asynccontextmanager
@@ -284,42 +247,15 @@ async def query(
         raise HTTPException(413, f"At most {MAX_IMAGES} images")
     if not question.strip() and not image_bytes:
         raise HTTPException(422, "Provide a question or at least one image")
-    if equipment_id and not user.can(equipment_id, "read"):
-        raise HTTPException(403, f"No access to equipment {equipment_id}")
-
-    start = time.perf_counter()
-    state = await run_in_threadpool(
-        svc.orchestrator.run,
-        query=question,
-        user_id=user.user_id,
-        access_groups=user.access_groups,
-        equipment_id=equipment_id.strip().upper(),
-        images=image_bytes,
-        document_ids=document_ids or None,
-    )
-    elapsed = time.perf_counter() - start
+    try:
+        state = await run_in_threadpool(
+            ask, svc, user, question, equipment_id, image_bytes, document_ids or None
+        )
+    except AuthError as exc:
+        raise HTTPException(403, str(exc)) from exc
     report = state.get("citation_report")
     tracker = state.get("budget_tracker")
     intent = state.get("intent")
-    METRICS.observe_query(str(intent or "blocked"), elapsed, report.is_valid if report else None)
-
-    with svc.postgres.engine.begin() as conn:
-        # Minimal journaling: no free text, only a hash of the question for correlation.
-        audit(
-            conn,
-            user.user_id,
-            "QUERY",
-            "assistant",
-            None,
-            {
-                "intent": intent,
-                "blocked": bool(state.get("is_blocked")),
-                "question_sha256": hashlib.sha256(question.encode()).hexdigest()[:16],
-                "images": len(image_bytes),
-                "evidence": len(state.get("retrieved_evidence", [])),
-                "duration_ms": round(elapsed * 1000),
-            },
-        )
 
     return QueryResponse(
         intent=intent,

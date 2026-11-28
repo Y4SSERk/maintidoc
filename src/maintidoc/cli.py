@@ -4,6 +4,7 @@
     uv run maintidoc ingest manual.pdf --document-id SAN-MAN-001 --revision 1.1 \\
         --title "Manuel SAN-LAB 2000" --equipment-family SAN-LAB-2000
     uv run maintidoc evaluate [--dataset path.json] [--mlflow]
+    uv run maintidoc purge                            # retention policy (schedule nightly)
     uv run maintidoc mcp                              # MCP server over stdio
 """
 
@@ -50,6 +51,13 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_purge(_: argparse.Namespace) -> int:
+    from maintidoc.maintenance import purge
+
+    print(json.dumps(purge(), indent=2))
+    return 0
+
+
 def _cmd_mcp(_: argparse.Namespace) -> int:
     from maintidoc.mcp.server import main
 
@@ -78,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dataset", default=None, help="JSON dataset (default: built-in SAN set)")
     p.add_argument("--mlflow", action="store_true", help="Log metrics to MLflow")
     p.set_defaults(func=_cmd_evaluate)
+
+    p = sub.add_parser("purge", help="Apply the retention policy (run periodically)")
+    p.set_defaults(func=_cmd_purge)
 
     p = sub.add_parser("mcp", help="Run the MCP tool server over stdio")
     p.set_defaults(func=_cmd_mcp)

@@ -66,6 +66,10 @@ def verify_password(password: str, stored: str) -> bool:
         return False
 
 
+# Verified against when the username does not exist, so both paths cost one scrypt.
+_DUMMY_HASH = hash_password("dummy-password-for-timing")
+
+
 def _token_hash(token: str) -> str:
     return hashlib.sha256(token.encode()).hexdigest()
 
@@ -130,9 +134,33 @@ class AuthService:
             if res.rowcount != 1:
                 raise AuthError(f"Unknown user {username!r}")
 
+    def _recent_failures(self, username: str) -> int:
+        with self.engine.connect() as conn:
+            return int(
+                conn.execute(
+                    text(
+                        """
+                        SELECT COUNT(*) FROM audit_log
+                        WHERE action = 'LOGIN_FAILED' AND resource_id = :u
+                          AND event_time > NOW() - make_interval(mins => :mins)
+                        """
+                    ),
+                    {"u": username, "mins": self.settings.login_lockout_minutes},
+                ).scalar_one()
+            )
+
     def login(self, username: str, password: str) -> tuple[str, Principal]:
-        """Verify credentials and open a session. Returns (opaque token, principal)."""
-        with self.engine.begin() as conn:
+        """Verify credentials and open a session. Returns (opaque token, principal).
+
+        - Lockout: after `login_max_failures` failures within `login_lockout_minutes`, the
+          account is refused (counted in the database, so it holds across processes).
+        - Unknown users still pay the scrypt cost, so timing does not reveal valid usernames.
+        - Failures are audited in their own transaction (never rolled back with the login).
+        """
+        if self._recent_failures(username) >= self.settings.login_max_failures:
+            raise AuthError("Too many failed attempts; try again later")
+
+        with self.engine.connect() as conn:
             row = (
                 conn.execute(
                     text(
@@ -144,15 +172,15 @@ class AuthService:
                 .mappings()
                 .first()
             )
-            if (
-                not row
-                or not row["is_active"]
-                or not verify_password(password, row["password_hash"])
-            ):
+        ok = verify_password(password, row["password_hash"] if row else _DUMMY_HASH)
+        if not row or not row["is_active"] or not ok:
+            with self.engine.begin() as conn:
                 audit(conn, row["id"] if row else None, "LOGIN_FAILED", "user", username)
-                raise AuthError("Invalid credentials")
-            groups = ROLE_ACCESS_GROUPS.get(row["role"], ["default"])
-            token = secrets.token_urlsafe(32)
+            raise AuthError("Invalid credentials")
+
+        groups = ROLE_ACCESS_GROUPS.get(row["role"], ["default"])
+        token = secrets.token_urlsafe(32)
+        with self.engine.begin() as conn:
             conn.execute(
                 text(
                     """

@@ -1,12 +1,11 @@
 """Section-based triplet dataset generator for cross-encoder fine-tuning.
 
-Generates (query, positive, negative) triplets from the ingested SAN-MAN-001 corpus
-with strict section-based partitioning to prevent query leakage between splits.
+Generates (query, positive, negative) triplets from any ingested corpus, with page-block
+partitioning so no query leaks between train / validation / test.
 
-Split Layout (SAN-MAN-001 Rev 1.1, pages 1-9):
-  - Train: Sections 1, 2, 4 (pages 1-3, 5)
-  - Validation: Section 3 (page 4)
-  - Test: Sections 5, 6 (pages 6-9)
+By default the split is derived per corpus (`contiguous_page_splits`). Curated presets can be
+passed explicitly, e.g. `SAN_MAN_001_SPLITS` for the reference SAN manual
+(train: pages 1-3, 5; validation: page 4; test: pages 6-9).
 """
 
 from __future__ import annotations
@@ -85,11 +84,38 @@ class TripletDataset:
 # Section 1: Introduction (p1), Section 2: Architecture (p2-3),
 # Section 3: Diagnostic (p4), Section 4: Procedures (p5),
 # Section 5: Workflow (p6-7), Section 6: Annexes (p8-9)
-SPLIT_DEFINITIONS: dict[str, set[int]] = {
+SAN_MAN_001_SPLITS: dict[str, set[int]] = {
     "train": {1, 2, 3, 5},  # Sections 1, 2, 4
     "val": {4},  # Section 3
     "test": {6, 7, 8, 9},  # Sections 5, 6
 }
+
+
+# Backward-compatible name of the SAN-MAN-001 preset.
+SPLIT_DEFINITIONS = SAN_MAN_001_SPLITS
+
+
+def contiguous_page_splits(
+    pages: set[int], train: float = 0.6, val: float = 0.15
+) -> dict[str, set[int]]:
+    """Generic split for any document: contiguous page blocks (no adjacent-section leakage).
+
+    Pages are sorted and cut into train / val / test blocks of roughly 60 / 15 / 25 %, each
+    split receiving at least one page when there are three pages or more.
+    """
+    ordered = sorted(pages)
+    n = len(ordered)
+    if n < 3:
+        return {"train": set(ordered), "val": set(), "test": set()}
+    n_train = max(1, round(n * train))
+    n_val = max(1, round(n * val))
+    n_train = min(n_train, n - 2)
+    n_val = min(n_val, n - n_train - 1)
+    return {
+        "train": set(ordered[:n_train]),
+        "val": set(ordered[n_train : n_train + n_val]),
+        "test": set(ordered[n_train + n_val :]),
+    }
 
 
 def _page_to_split(
@@ -202,7 +228,8 @@ class TripletGenerator:
     ) -> None:
         self.seed = seed
         self.rng = random.Random(seed)
-        self.split_definitions = split_definitions or SPLIT_DEFINITIONS
+        # None => derived per corpus by `generate` (contiguous page blocks).
+        self.split_definitions: dict[str, set[int]] = split_definitions or {}
 
     def generate(
         self,
@@ -226,7 +253,11 @@ class TripletGenerator:
             e for e in elements if e.get("content_text") and len(e["content_text"].strip()) >= 20
         ]
 
-        # 2. Partition elements by split
+        # 2. Partition elements by split (generic contiguous split unless a preset was given)
+        if not self.split_definitions:
+            self.split_definitions = contiguous_page_splits(
+                {int(e.get("page_number", 1)) for e in valid_elements}
+            )
         split_elements: dict[str, list[dict[str, Any]]] = {
             "train": [],
             "val": [],

@@ -10,6 +10,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from maintidoc.config import Profile, Settings, get_settings
+from maintidoc.inference import MODEL_LOCK
 
 
 class EmbeddingService(Protocol):
@@ -176,27 +177,34 @@ class SentenceTransformerEmbeddingService:
         self._visual_model: Any = None
 
     def _get_text_model(self) -> Any:
-        if self._text_model is None:
-            from sentence_transformers import SentenceTransformer
+        with MODEL_LOCK:
+            if self._text_model is None:
+                from sentence_transformers import SentenceTransformer
 
-            self._text_model = SentenceTransformer(self.text_model_name)
-        return self._text_model
+                self._text_model = SentenceTransformer(self.text_model_name)
+            return self._text_model
 
     def _get_visual_model(self) -> Any:
-        if self._visual_model is None:
-            from sentence_transformers import SentenceTransformer
+        with MODEL_LOCK:
+            if self._visual_model is None:
+                from sentence_transformers import SentenceTransformer
 
-            self._visual_model = SentenceTransformer(self.visual_model_name, trust_remote_code=True)
-        return self._visual_model
+                self._visual_model = SentenceTransformer(
+                    self.visual_model_name, trust_remote_code=True
+                )
+            return self._visual_model
+
+    @staticmethod
+    def _encode(model: Any, inputs: list[Any]) -> list[list[float]]:
+        with MODEL_LOCK:
+            embeddings = model.encode(inputs, normalize_embeddings=True)
+        return [emb.tolist() for emb in embeddings]
 
     def embed_text(self, texts: list[str]) -> list[list[float]]:
         """Encode text using BGE-M3 text encoder."""
         if not texts:
             return []
-        model = self._get_text_model()
-        embeddings = model.encode(texts, normalize_embeddings=True)
-        raw_list = [emb.tolist() for emb in embeddings]
-        return self._validate_and_normalize(raw_list)
+        return self._validate_and_normalize(self._encode(self._get_text_model(), texts))
 
     def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
         """Encode images using Jina CLIP v2 image encoder with context-managed RGB conversion."""
@@ -211,18 +219,13 @@ class SentenceTransformerEmbeddingService:
         for b in images_bytes:
             with Image.open(BytesIO(b)) as img:
                 images.append(img.convert("RGB"))
-        embeddings = model.encode(images, normalize_embeddings=True)
-        raw_list = [emb.tolist() for emb in embeddings]
-        return self._validate_and_normalize(raw_list)
+        return self._validate_and_normalize(self._encode(model, images))
 
     def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
         """Encode text query in Jina CLIP v2 shared space using its text encoder."""
         if not texts:
             return []
-        model = self._get_visual_model()
-        embeddings = model.encode(texts, normalize_embeddings=True)
-        raw_list = [emb.tolist() for emb in embeddings]
-        return self._validate_and_normalize(raw_list)
+        return self._validate_and_normalize(self._encode(self._get_visual_model(), texts))
 
     def _validate_and_normalize(self, embeddings_list: list[list[float]]) -> list[list[float]]:
         """Strictly validate dimension and L2-normalize before vectors reach storage.
@@ -243,10 +246,12 @@ class SentenceTransformerEmbeddingService:
         return result
 
 
-@lru_cache(maxsize=1)
-def _shared_target_service() -> SentenceTransformerEmbeddingService:
-    """One process-wide target embedder so ingestion and retrieval share loaded weights."""
-    return SentenceTransformerEmbeddingService()
+@lru_cache(maxsize=2)
+def _shared_target_service(
+    text_model: str, visual_model: str
+) -> SentenceTransformerEmbeddingService:
+    """One process-wide target embedder per model pair: ingestion and retrieval share weights."""
+    return SentenceTransformerEmbeddingService(text_model, visual_model)
 
 
 def get_embedding_service(
@@ -258,9 +263,9 @@ def get_embedding_service(
     service raises immediately on model-loading failure: simulated embeddings are never
     silently substituted in production pipelines.
     """
+    cfg = settings or get_settings()
     if prefer_dev is None:
-        cfg = settings or get_settings()
         prefer_dev = cfg.maintidoc_profile == Profile.DEV
     if prefer_dev:
         return FastDevEmbeddingService()
-    return _shared_target_service()
+    return _shared_target_service(cfg.text_embedding_model, cfg.visual_embedding_model)

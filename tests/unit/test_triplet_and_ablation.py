@@ -204,14 +204,23 @@ class TestTripletGenerator:
             ("test", dataset.test),
         ]:
             for t in triplets:
-                pos_split = _page_to_split(id_to_page[t.positive_element_id])
-                neg_split = _page_to_split(id_to_page[t.negative_element_id])
+                pos_split = _page_to_split(id_to_page[t.positive_element_id], gen.split_definitions)
+                neg_split = _page_to_split(id_to_page[t.negative_element_id], gen.split_definitions)
                 assert pos_split == split_name, (
                     f"Positive leaked: {t.positive_element_id} in {pos_split}, expected {split_name}"
                 )
                 assert neg_split == split_name, (
                     f"Negative leaked: {t.negative_element_id} in {neg_split}, expected {split_name}"
                 )
+
+    def test_generic_split_is_contiguous_and_complete(self) -> None:
+        from maintidoc.experiment.triplet_generator import contiguous_page_splits
+
+        splits = contiguous_page_splits(set(range(1, 21)))
+        assert sorted(splits["train"]) == list(range(1, 13))
+        assert sorted(splits["val"]) == [13, 14, 15]
+        assert sorted(splits["test"]) == list(range(16, 21))
+        assert contiguous_page_splits({1, 2}) == {"train": {1, 2}, "val": set(), "test": set()}
 
     def test_deterministic_with_same_seed(self) -> None:
         elements = _make_elements()

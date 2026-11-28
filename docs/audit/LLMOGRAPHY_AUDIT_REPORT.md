@@ -1,3 +1,5 @@
+> **Historical document.** This file describes MaintiDoc *before* the v0.2 hardening (Nov 2026) and is kept for the project record. The current architecture, rules and commands are in the root `README.md` and `AGENTS.md`.
+
 # MaintiDoc — LLMography Audit Report
 **Methodological Framework:** Dr. Mohammed Bousmah (*arXiv:2606.29437*)  
 **Subject:** MaintiDoc Engineering Lifecycle & Human-AI Co-Production Trajectory  

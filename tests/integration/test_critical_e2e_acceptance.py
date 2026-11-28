@@ -135,6 +135,7 @@ class TestIntegratedWorkflowSteps1To4:
             user_id=SEEDED_TECH_ID,
             access_groups=["technicians"],
             equipment_id=SEEDED_EQUIPMENT_ID,
+            equipment_permissions=["read", "ticket_create"],
         )
         assert state3["is_blocked"] is False
         assert state3.get("pending_approval") is not None

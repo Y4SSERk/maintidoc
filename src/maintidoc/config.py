@@ -61,10 +61,21 @@ class Settings(BaseSettings):
     # Override with e.g. OLLAMA_MODEL=llama3.1:70b in the production environment.
     ollama_model: str = "llama3.2"
 
+    # --- TARGET models (override to trade quality for RAM/latency; compare with `evaluate`) ---
+    text_embedding_model: str = "BAAI/bge-m3"
+    visual_embedding_model: str = "jinaai/jina-clip-v2"
+    reranker_model: str = "BAAI/bge-reranker-v2-m3"
+
     # --- Security Secrets ---
     approval_secret_key: str = Field(default="changeme_approval_key", repr=False)
     # Lifetime of API session tokens (hours).
     session_ttl_hours: int = 12
+    login_max_failures: int = 5
+    login_lockout_minutes: int = 15
+
+    # --- Retention (uv run maintidoc purge) ---
+    audit_retention_days: int = 365
+    superseded_revisions_kept: int = 1
 
     # --- Telemetry ---
     log_level: str = "INFO"
@@ -124,7 +135,8 @@ class Settings(BaseSettings):
         """Query timeout in seconds, resolved from override or profile default."""
         if self.query_timeout_seconds is not None:
             return self.query_timeout_seconds
-        return 120 if self.maintidoc_profile == Profile.DEV else 60
+        # TARGET on CPU measured ~80 s per model call (llama3.2:3b), up to 2 calls per query.
+        return 120 if self.maintidoc_profile == Profile.DEV else 240
 
 
 def get_settings() -> Settings:

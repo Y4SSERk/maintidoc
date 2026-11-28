@@ -11,7 +11,7 @@ This file documents conventions for AI coding assistants working on this reposit
 - **FastAPI** — the single authenticated HTTP boundary (`api/app.py`). Identity and access groups come from the session, never from the client.
 - **LangGraph** — workflow orchestration. Bounded state graphs; every loop is capped by the model-call budget and the query deadline.
 - **FastMCP** — MCP tool server (`uv run maintidoc mcp`). 3 tools only: `get_equipment_history`, `get_open_tickets`, `create_ticket`; callers authenticate with a session token.
-- **Dependencies** — keep the core install light; heavy stacks go in extras (`ml`, `ui`, `experiment`, `bot`) and are imported lazily.
+- **Dependencies** — keep the core install light; heavy stacks go in extras (`ml`, `ui`, `experiment`) and are imported lazily.
 
 ## Code Style
 
@@ -34,7 +34,7 @@ This file documents conventions for AI coding assistants working on this reposit
 
 - `tests/unit/` — no external services; the DEV profile is forced by `tests/conftest.py`.
 - `tests/integration/` — requires Docker services running (< 30s).
-- `tests/security/` — injection, tampering, auth bypass tests (< 15s).
+- Security tests (injection, tampering, auth bypass) live in `tests/unit/test_hardening.py` and `tests/integration/test_hardening_integration.py`.
 - `tests/smoke/` — end-to-end scenario validation.
 - Run all: `uv run pytest`
 - Run integration only: `uv run pytest tests/integration/ -v`

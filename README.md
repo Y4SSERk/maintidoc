@@ -14,7 +14,7 @@ equipment, by construction.
 
 ```
  Streamlit UI ─┐                        ┌─► PostgreSQL  (authority: active revisions, elements,
- Telegram bot ─┼─► FastAPI (auth, RBAC, │               FTS, users/sessions, tickets, audit log)
+ HTTP clients ─┼─► FastAPI (auth, RBAC, │               FTS, users/sessions, tickets, audit log)
  MCP clients ──┘    audit, metrics)     ├─► Qdrant      (dense text + visual vectors, no authority)
                          │              ├─► MinIO       (PDFs, figure images)
                 LangGraph workflow ─────┤
@@ -37,7 +37,8 @@ merged with weighted RRF (k=60), revalidated against PostgreSQL in a single quer
 hash, page, access groups), then reranked. When the evidence shares no code and too few query terms,
 the system abstains.
 
-**Workflow** (bounded by a model-call budget and a wall-clock deadline): deterministic safety guard →
+**Workflow** (bounded by a model-call budget and a wall-clock deadline, default 120 s dev / 240 s
+target): deterministic safety guard →
 intent router (documents / history / ticket / clarification) → retrieval with one relaxed retry →
 generation → citation verification with at most one repair pass.
 
@@ -64,7 +65,7 @@ Run a client:
 uv run uvicorn maintidoc.api.app:app --port 8000          # HTTP API  (docs: /docs)
 uv run streamlit run src/maintidoc/ui/app.py              # web UI    (login required)
 uv run maintidoc mcp                                      # MCP server (stdio)
-uv run --extra bot python -m maintidoc.clients.telegram_bot   # Telegram client
+uv run maintidoc purge                                    # retention policy (schedule nightly)
 ```
 
 Or run the API in Docker: `docker compose --env-file .env -f docker/docker-compose.yml --profile app up -d`.
@@ -72,7 +73,19 @@ Or run the API in Docker: `docker compose --env-file .env -f docker/docker-compo
 ### Dependency footprint
 
 The core install (API, workflow, storage, PDF) has no torch, MLflow or Streamlit. Optional extras:
-`ml` (TARGET models), `ui` (Streamlit), `experiment` (MLflow), `bot` (Telegram), `dev`.
+`ml` (TARGET models), `ui` (Streamlit), `experiment` (MLflow), `dev`.
+
+### Resource profile (measured)
+
+| | DEV | TARGET (CPU) |
+|---|---|---|
+| Retrieval | 4 DB round trips, ~20 ms p50 | same, plus encoders |
+| Generation | instant (mock) | ~80 s per Ollama call (llama3.2:3b) |
+| RAM | ~250 MB API process | ~7–9 GB (3 encoders + Ollama) |
+
+Model loading and inference are serialized per process (one lock), so concurrent requests never
+load weights twice. To trade quality for RAM/latency, override `TEXT_EMBEDDING_MODEL`,
+`VISUAL_EMBEDDING_MODEL`, `RERANKER_MODEL` or `OLLAMA_MODEL` and compare with `maintidoc evaluate`.
 
 ---
 
@@ -80,6 +93,8 @@ The core install (API, workflow, storage, PDF) has no torch, MLflow or Streamlit
 
 All endpoints except `/health`, `/metrics` and `/auth/login` require `Authorization: Bearer <token>`.
 Identity, access groups and equipment permissions are resolved **server-side** from the session.
+After 5 failed logins in 15 minutes an account is locked temporarily (`LOGIN_MAX_FAILURES`,
+`LOGIN_LOCKOUT_MINUTES`); unknown usernames cost the same time as wrong passwords.
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -119,13 +134,14 @@ missing fine-tuned checkpoint is reported as skipped (DEV) or raises an error (T
 
 ```bash
 uv run pytest tests/unit          # fast, no services
-uv run pytest tests/integration   # needs the Docker services
+uv run pytest tests/integration   # needs the Docker services (restores your active revision)
 uv run ruff check . && uv run ruff format --check src tests && uv run mypy src
 ```
 
 The tests force the DEV profile regardless of `.env`; smoke tests opt into the configured runtime
-with `MAINTIDOC_SMOKE_USE_ENV=1`. CI (`.github/workflows/ci.yml`) runs lint, type checks, migrations
-and unit tests.
+with `MAINTIDOC_SMOKE_USE_ENV=1`. CI (`.github/workflows/ci.yml`) runs lint, type checks and unit tests, then the integration
+tests against PostgreSQL, Qdrant and MinIO (MLflow-dependent tests are marked `mlflow` and skipped
+there).
 
 ### Switching profiles
 

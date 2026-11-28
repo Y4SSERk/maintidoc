@@ -11,14 +11,9 @@ from typing import Any
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
 
+from maintidoc.application import ask, build_services
 from maintidoc.config import Profile, get_settings
-from maintidoc.mcp.server import MaintenanceMCPService
-from maintidoc.orchestration.graph import WorkflowOrchestrator
-from maintidoc.security.approval import ApprovalManager
-from maintidoc.security.auth import AuthError, AuthService, Principal
-from maintidoc.storage.minio import MinIOStorageAdapter
-from maintidoc.storage.postgres import PostgresStorageAdapter
-from maintidoc.storage.qdrant import QdrantStorageAdapter
+from maintidoc.security.auth import AuthError, Principal
 
 esc = html.escape  # every user/DB-controlled value inside unsafe_allow_html MUST be escaped
 ALLOWED_IMAGE_EXTENSIONS: tuple[str, ...] = ("png", "jpg", "jpeg", "webp")
@@ -227,35 +222,18 @@ st.set_page_config(
 
 @st.cache_resource
 def get_maintidoc_services(profile: Profile = Profile.DEV) -> dict[str, Any]:
-    """Initialize and cache system services, keyed by deployment profile.
-
-    The *profile* parameter is a hashable enum that becomes part of Streamlit's
-    cache key.  DEV and TARGET therefore produce separate cached instances, and
-    switching MAINTIDOC_PROFILE forces a fresh initialization.
-    """
-    settings = get_settings()
-    postgres = PostgresStorageAdapter(settings)
-    qdrant = QdrantStorageAdapter(settings)
-    minio = MinIOStorageAdapter(settings)
-    approval_mgr = ApprovalManager(settings=settings, engine=postgres.engine)
-    mcp_svc = MaintenanceMCPService(
-        settings=settings, engine=postgres.engine, approval_manager=approval_mgr
-    )
-    orchestrator = WorkflowOrchestrator(
-        settings=settings,
-        retrieval_service=None,
-        mcp_service=mcp_svc,
-        approval_manager=approval_mgr,
-    )
+    """Initialize and cache the shared application services, keyed by deployment profile."""
+    svc = build_services(get_settings())
     return {
-        "auth": AuthService(settings, engine=postgres.engine),
-        "settings": settings,
-        "postgres": postgres,
-        "qdrant": qdrant,
-        "minio": minio,
-        "approval_mgr": approval_mgr,
-        "mcp_svc": mcp_svc,
-        "orchestrator": orchestrator,
+        "app": svc,
+        "auth": svc.auth,
+        "settings": svc.settings,
+        "postgres": svc.postgres,
+        "qdrant": svc.qdrant,
+        "minio": svc.minio,
+        "approval_mgr": svc.approvals,
+        "mcp_svc": svc.mcp,
+        "orchestrator": svc.orchestrator,
     }
 
 
@@ -612,12 +590,12 @@ def main() -> None:
                 with st.spinner("Multimodal retrieval and citation verification in progress..."):
                     try:
                         state = dict(
-                            services["orchestrator"].run(
-                                query=user_query,
-                                user_id=principal.user_id,
-                                access_groups=principal.access_groups,
-                                equipment_id=equipment_id,
-                                images=valid_image_bytes or None,
+                            ask(
+                                services["app"],
+                                principal,
+                                user_query,
+                                equipment_id,
+                                valid_image_bytes or None,
                             )
                         )
                     except Exception as exc:

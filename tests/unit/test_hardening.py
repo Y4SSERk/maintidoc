@@ -320,3 +320,52 @@ def test_model_failure_degrades_gracefully() -> None:
     assert state["final_response"] == MODEL_UNAVAILABLE_MESSAGE
     assert state["retrieved_evidence"]  # evidence still returned to the user
     assert state.get("citation_report") is None
+
+
+def test_concurrent_first_use_loads_model_once() -> None:
+    import threading
+    import time
+    from unittest.mock import patch
+
+    from maintidoc.ingestion.embedder import SentenceTransformerEmbeddingService
+
+    calls: list[int] = []
+
+    def slow_load(*_a: object, **_k: object) -> MagicMock:
+        calls.append(1)
+        time.sleep(0.05)
+        return MagicMock()
+
+    with (
+        patch("maintidoc.ingestion.embedder._check_ram"),
+        patch("sentence_transformers.SentenceTransformer", side_effect=slow_load),
+    ):
+        svc = SentenceTransformerEmbeddingService()
+        threads = [threading.Thread(target=svc._get_text_model) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+    assert len(calls) == 1
+
+
+def test_ticket_draft_requires_ticket_create_permission() -> None:
+    orch, _ = _orchestrator(["unused"], [True])
+    approvals = orch.approval  # type: ignore[attr-defined]
+    approvals.create_approval_request.return_value = (uuid4(), "token-abc")
+    denied = orch.run(  # type: ignore[attr-defined]
+        query="Créer un ticket pour AL-01",
+        user_id=uuid4(),
+        equipment_id="SAN-LAB-2000",
+        equipment_permissions=["read"],
+    )
+    assert denied["pending_approval"] is None
+    approvals.create_approval_request.assert_not_called()
+
+    allowed = orch.run(  # type: ignore[attr-defined]
+        query="Créer un ticket pour AL-01",
+        user_id=uuid4(),
+        equipment_id="SAN-LAB-2000",
+        equipment_permissions=["read", "ticket_create"],
+    )
+    assert allowed["pending_approval"]["token"] == "token-abc"

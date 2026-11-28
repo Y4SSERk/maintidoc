@@ -77,6 +77,16 @@ def test_sample_query_buttons_replace_input_and_remain_editable() -> None:
         patch("maintidoc.security.auth.AuthService", return_value=MagicMock()),
         patch("maintidoc.mcp.server.MaintenanceMCPService", return_value=MagicMock()),
         patch("maintidoc.orchestration.graph.WorkflowOrchestrator", return_value=mock_orchestrator),
+        patch(
+            "maintidoc.application.build_services",
+            return_value=MagicMock(
+                postgres=mock_postgres,
+                qdrant=mock_qdrant,
+                minio=mock_minio,
+                orchestrator=mock_orchestrator,
+                settings=mock_settings,
+            ),
+        ),
         patch("urllib.request.urlopen", return_value=mock_resp),
     ):
         from uuid import uuid4

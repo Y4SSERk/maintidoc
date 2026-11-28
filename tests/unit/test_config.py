@@ -17,7 +17,7 @@ def test_target_profile():
     settings = Settings(maintidoc_profile=Profile.TARGET)
     assert settings.maintidoc_profile == Profile.TARGET
     assert settings.effective_max_model_calls == 6
-    assert settings.effective_query_timeout == 60
+    assert settings.effective_query_timeout == 240
 
 
 def test_budget_override():

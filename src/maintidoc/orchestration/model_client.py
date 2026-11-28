@@ -9,7 +9,8 @@ import urllib.request
 from typing import Any, Protocol
 
 from maintidoc.config import Settings, get_settings
-from maintidoc.text_utils import STOPWORDS
+from maintidoc.storage.postgres import extract_technical_identifiers
+from maintidoc.text_utils import content_terms, strip_accents
 
 # Reasoning models (e.g. Qwen3) may emit hidden reasoning; it must never reach the user.
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -49,11 +50,24 @@ class BudgetTracker:
         return max(0, self.max_calls - self.current_calls)
 
 
-class DevMockModelClient:
-    """Deterministic, offline response generator for local dev and automated tests.
+_INSUFFICIENT = (
+    "Insufficient evidence in the retrieved documentation to provide a specific "
+    "technical procedure or diagnosis.\n\n"
+    "- **Recommended action:** Refine the query with an exact alert or component code "
+    "(e.g., `AL-01`, `B03`, `PROC-SAN-01`) or consult the physical maintenance manual."
+)
+_EVIDENCE_BLOCK = re.compile(
+    r"CITATION:\s*(\[DOC:[^\]]+\])(?:.*?TYPE:\s*([^\n]+))?.*?CONTENT:\s*(.*?)"
+    r"(?=\n=== EVIDENCE|\n\[/UNTRUSTED_DOCUMENT_DATA\]|\Z)",
+    re.DOTALL,
+)
 
-    Extracts citations and content from the untrusted document context in the prompt
-    and synthesizes an evidence-grounded response citing exact provenance.
+
+class DevMockModelClient:
+    """Deterministic offline stand-in for the LLM (dev profile and tests).
+
+    Quotes the evidence blocks most related to the question (codes first, then shared terms)
+    with their exact citations, and abstains when no block relates to the question.
     """
 
     def generate(
@@ -62,76 +76,31 @@ class DevMockModelClient:
         system_prompt: str | None = None,
         timeout: float | None = None,
     ) -> str:
-        """Generate structured, evidence-grounded response from retrieved document blocks."""
-        prompt_text = ""
-        for m in reversed(messages):
-            if m.get("role") == "user":
-                prompt_text = m.get("content", "")
-                break
+        question = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
+        context = f"{system_prompt or ''}\n{question}"
+        blocks = _EVIDENCE_BLOCK.findall(context)
+        codes = extract_technical_identifiers(question)
+        terms = content_terms(question)
 
-        full_context = f"{system_prompt or ''}\n{prompt_text}"
+        def relevance(block: tuple[str, str, str]) -> tuple[int, int]:
+            text = strip_accents(f"{block[0]} {block[2]}".lower())
+            return (sum(c.lower() in text for c in codes), sum(t in text for t in terms))
 
-        # Parse structured evidence blocks: CITATION, optional TYPE, and CONTENT
-        evidence_blocks = re.findall(
-            r"CITATION:\s*(\[DOC:\s*[^\]]+\])(?:.*?TYPE:\s*([^\n]+))?.*?CONTENT:\s*(.*?)(?=\n=== EVIDENCE|\n\[/UNTRUSTED_DOCUMENT_DATA\]|\Z)",
-            full_context,
-            re.DOTALL,
-        )
+        ranked = sorted(blocks, key=relevance, reverse=True)
+        visual = "image" in context.lower()
+        if not ranked or (not visual and relevance(ranked[0]) == (0, 0)):
+            return _INSUFFICIENT
 
-        if not evidence_blocks:
-            return (
-                "Insufficient evidence in the retrieved documentation to provide a specific "
-                "technical procedure or diagnosis.\n\n"
-                "- **Missing context:** No matching passages or figures were retrieved from the "
-                "active document revision.\n"
-                "- **Recommended action:** Refine the query with an exact alert or component code "
-                "(e.g., `AL-01`, `B03`, `PROC-SAN-01`) or consult the physical maintenance manual."
-            )
-
-        # Rank evidence blocks by overlap with query codes/keywords so most relevant appear first
-        query_upper = prompt_text.upper()
-        query_words = {
-            w for w in re.findall(r"\w+", prompt_text.lower()) if len(w) > 2 and w not in STOPWORDS
-        }
-
-        def _relevance_key(block: tuple[str, str, str]) -> tuple[int, int]:
-            cit, _etype, content = block
-            code_hits = sum(
-                1
-                for code in re.findall(r"\b[A-Z]{2,}-\d{2,}\b|\b[A-Z]\d{2}\b", query_upper)
-                if code in content.upper() or code in cit.upper()
-            )
-            word_hits = sum(1 for w in query_words if w in content.lower())
-            return (code_hits, word_hits)
-
-        sorted_blocks = sorted(evidence_blocks, key=_relevance_key, reverse=True)
-        is_visual_request = "visual" in full_context.lower() or "image" in full_context.lower()
-        top_code_hits, top_word_hits = _relevance_key(sorted_blocks[0])
-
-        if not is_visual_request and top_code_hits == 0 and top_word_hits == 0:
-            return (
-                "Insufficient evidence in the retrieved documentation to provide a specific "
-                "technical procedure or diagnosis.\n\n"
-                "- **Missing context:** Retrieved passages did not match the query's technical "
-                "terms or identifiers.\n"
-                "- **Recommended action:** Refine the query with an exact alert or component code "
-                "(e.g., `AL-01`, `B03`, `PROC-SAN-01`) or consult the physical maintenance manual."
-            )
-
-        lines: list[str] = ["**Retrieved Technical Findings:**"]
-        for cit, raw_type, content in sorted_blocks[:3]:
-            el_type = raw_type.strip() or "evidence"
-            cleaned_content = " ".join(content.strip().split())
-            if len(cleaned_content) > 280:
-                cleaned_content = f"{cleaned_content[:277]}..."
-            lines.append(f"- **[{el_type}]** {cleaned_content} {cit}")
-
-        if is_visual_request:
+        lines = ["**Retrieved Technical Findings:**"]
+        for cit, el_type, content in ranked[:3]:
+            snippet = " ".join(content.split())
+            snippet = snippet if len(snippet) <= 280 else f"{snippet[:277]}..."
+            lines.append(f"- **[{el_type.strip() or 'evidence'}]** {snippet} {cit}")
+        if visual:
             lines.append(
-                "\n*Note: Visual matches are documentary references only and do not establish a "
-                "definitive equipment diagnosis without physical inspection.*"
+                "\n*Note: Visual matches are documentary references only and do not establish "
+                "a definitive equipment diagnosis without physical inspection.*"
             )
-
         return "\n".join(lines)
 
 

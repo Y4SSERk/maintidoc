@@ -79,6 +79,7 @@ class TestLangGraphWorkflow:
             user_id=SEEDED_TECH_ID,
             access_groups=["technicians"],
             equipment_id="SAN-LAB-2000",
+            equipment_permissions=["read", "ticket_create"],
         )
 
         assert state["is_blocked"] is False

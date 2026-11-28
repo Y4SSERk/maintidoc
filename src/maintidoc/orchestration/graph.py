@@ -74,6 +74,7 @@ class AssistantState(TypedDict, total=False):
     user_id: UUID
     access_groups: list[str]
     equipment_id: str
+    equipment_permissions: list[str]
     document_ids: list[str] | None
     intent: Intent
     scope: RetrievalScope | None
@@ -204,6 +205,8 @@ class WorkflowOrchestrator:
 
     def _retrieval_node(self, state: AssistantState) -> dict[str, Any]:
         """Hybrid multimodal retrieval over the caller's scope (resolved once, then reused)."""
+        if self._remaining(state) <= 0:
+            return {"retrieved_evidence": [], "retrieval_attempts": MAX_RETRIEVAL_ATTEMPTS}
         scope = self._scope(state)
         evidence = self.retrieval.search_hybrid(
             query=state.get("search_query") or state.get("query", ""),
@@ -242,6 +245,8 @@ class WorkflowOrchestrator:
     def _mcp_node(self, state: AssistantState) -> dict[str, Any]:
         """Maintenance history + open tickets via MCP tools, plus supporting manual evidence."""
         eq_id = state.get("equipment_id", "")
+        if self._remaining(state) <= 0:
+            return {"retrieved_evidence": [], "mcp_history": [], "mcp_open_tickets": []}
         scope = self._scope(state)
         evidence = self.retrieval.search_hybrid(
             query=state.get("query", ""),
@@ -266,6 +271,11 @@ class WorkflowOrchestrator:
                 "pending_approval": None,
                 "final_response": "Création de ticket impossible : utilisateur authentifié et "
                 "équipement requis.",
+            }
+        if "ticket_create" not in state.get("equipment_permissions", []):
+            return {
+                "pending_approval": None,
+                "final_response": f"Vous n'avez pas l'autorisation de créer un ticket sur {eq_id}.",
             }
         title = f"Intervention requise sur {eq_id}"
         description = f"Ticket initié suite à la demande: {query.strip()}"
@@ -410,10 +420,12 @@ class WorkflowOrchestrator:
         equipment_id: str = "",
         images: list[bytes] | None = None,
         document_ids: list[str] | None = None,
+        equipment_permissions: list[str] | None = None,
     ) -> AssistantState:
         """Execute the workflow for an authenticated user request.
 
-        `user_id` and `access_groups` must come from the authenticated session (API layer);
+        `user_id`, `access_groups` and `equipment_permissions` (the caller's permissions on
+        `equipment_id`) must come from the authenticated session (API layer);
         with no access groups the retrieval fails closed and returns no evidence.
         """
         initial_state: AssistantState = {
@@ -421,6 +433,7 @@ class WorkflowOrchestrator:
             "images": [img for img in (images or []) if img],
             "access_groups": access_groups or [],
             "equipment_id": equipment_id,
+            "equipment_permissions": equipment_permissions or [],
             "document_ids": document_ids,
             "retrieval_attempts": 0,
             "citation_repairs": 0,

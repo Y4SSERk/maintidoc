@@ -9,7 +9,11 @@ from typing import Any
 import pytest
 
 from maintidoc.experiment.ablation import AblationRunner, MLflowExperimentLogger
-from maintidoc.experiment.triplet_generator import TripletGenerator, _page_to_split
+from maintidoc.experiment.triplet_generator import (
+    SAN_MAN_001_SPLITS,
+    TripletGenerator,
+    _page_to_split,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -61,7 +65,7 @@ class TestM4TripletFromCorpus:
         assert len(elements) >= 50, f"Expected at least 50 elements, got {len(elements)}"
 
         # Generate triplets
-        gen = TripletGenerator(seed=42)
+        gen = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS)
         dataset = gen.generate(elements, triplets_per_element=3)
 
         # Verify non-trivial output
@@ -87,7 +91,9 @@ class TestM4TripletFromCorpus:
         elements = _fetch_san_elements(pg_engine)
 
         # Generate triplets
-        dataset = TripletGenerator(seed=42).generate(elements, triplets_per_element=3)
+        dataset = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS).generate(
+            elements, triplets_per_element=3
+        )
         assert dataset.total > 0
 
         # Real-pipeline ablation (dev: no fine-tuned checkpoint -> condition skipped, reported)
@@ -99,12 +105,15 @@ class TestM4TripletFromCorpus:
             assert 0.0 <= r.mrr_at_10 <= 1.0
             assert r.num_queries == len(dataset.test)
 
+    @pytest.mark.mlflow
     def test_mlflow_experiment_logging(self, settings, pg_engine, tmp_path):
         """Log a complete M4 experiment to MLflow and verify the run exists."""
         import mlflow
 
         elements = _fetch_san_elements(pg_engine)
-        dataset = TripletGenerator(seed=42).generate(elements, triplets_per_element=2)
+        dataset = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS).generate(
+            elements, triplets_per_element=2
+        )
         report = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none")).run(
             dataset
         )

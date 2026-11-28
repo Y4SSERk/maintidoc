@@ -1,3 +1,5 @@
+> **Historical document.** This file describes MaintiDoc *before* the v0.2 hardening (Nov 2026) and is kept for the project record. The current architecture, rules and commands are in the root `README.md` and `AGENTS.md`.
+
 # MaintiDoc — TARGET Profile Readiness Roadmap & Safe Migration Plan
 
 > **Document Type:** Production Readiness Roadmap & Migration Manual  

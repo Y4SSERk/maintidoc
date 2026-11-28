@@ -202,6 +202,7 @@ class TestMinIOConnectivity:
 # ---- MLflow ----
 
 
+@pytest.mark.mlflow
 class TestMLflowConnectivity:
     """Verify MLflow tracking server is reachable and supports metrics & artifact upload/download."""
 
