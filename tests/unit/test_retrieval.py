@@ -1,0 +1,243 @@
+"""Unit tests for M2 Increment 1 retrieval components."""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+from uuid import UUID, uuid4
+
+import pytest
+
+from maintidoc.domain.models import (
+    ElementType,
+    EmbeddingProfileMismatchError,
+    MatchType,
+    RetrievedElement,
+)
+from maintidoc.retrieval.service import RetrievalService
+from maintidoc.storage.postgres import PostgresStorageAdapter, extract_technical_identifiers
+from maintidoc.storage.qdrant import QdrantStorageAdapter
+
+pytestmark = pytest.mark.unit
+
+
+def test_extract_technical_identifiers():
+    """Extracts fault codes, slots, switches, procedures, and table rows correctly."""
+    query = (
+        "En cas d'alarme AL-01 ou AL-02 sur le disque B03, vérifier le switch FC-SW01 "
+        "et le contrôleur CTRL-B selon PROC-SAN-01 et l'incident INC-104 (réf P05-TAB01-R02)."
+    )
+    identifiers = extract_technical_identifiers(query)
+
+    assert "AL-01" in identifiers
+    assert "AL-02" in identifiers
+    assert "B03" in identifiers
+    assert "FC-SW01" in identifiers
+    assert "CTRL-B" in identifiers
+    assert "PROC-SAN-01" in identifiers
+    assert "INC-104" in identifiers
+    assert "P05-TAB01-R02" in identifiers
+
+    # Case-insensitivity & normalization
+    lower_query = "erreur al-05 détectée sur b01"
+    lower_identifiers = extract_technical_identifiers(lower_query)
+    assert lower_identifiers == ["AL-05", "B01"]
+
+    # Plain query with no codes returns empty list
+    plain_query = "Comment redémarrer la baie de stockage en toute sécurité ?"
+    assert extract_technical_identifiers(plain_query) == []
+
+
+def test_postgres_lexical_empty_access_groups_returns_empty():
+    """Empty access groups immediately return empty list without executing query."""
+    adapter = PostgresStorageAdapter.__new__(PostgresStorageAdapter)
+    adapter.engine = MagicMock()
+
+    rev_id = uuid4()
+    # Empty access groups
+    res1 = adapter.search_lexical("contrôleur", rev_id, access_groups=[])
+    assert res1 == []
+
+    # Empty query
+    res2 = adapter.search_lexical("", rev_id, access_groups=["technicians"])
+    assert res2 == []
+
+    # Engine was never touched
+    adapter.engine.connect.assert_not_called()
+
+
+def test_postgres_exact_identifier_empty_inputs_returns_empty():
+    """Empty access groups or empty identifiers list immediately returns empty list."""
+    adapter = PostgresStorageAdapter.__new__(PostgresStorageAdapter)
+    adapter.engine = MagicMock()
+
+    rev_id = uuid4()
+    assert adapter.search_exact_identifiers([], rev_id, ["technicians"]) == []
+    assert adapter.search_exact_identifiers(["AL-01"], rev_id, []) == []
+    adapter.engine.connect.assert_not_called()
+
+
+def test_qdrant_empty_access_groups_returns_empty():
+    """Qdrant search methods fail-safe and return empty list when access groups is empty."""
+    adapter = QdrantStorageAdapter.__new__(QdrantStorageAdapter)
+    adapter.client = MagicMock()
+
+    rev_id = uuid4()
+    dummy_vec = [0.1] * 1024
+
+    assert adapter.search_text(dummy_vec, rev_id, access_groups=[]) == []
+    assert adapter.search_text([], rev_id, access_groups=["technicians"]) == []
+
+    assert adapter.search_visual(dummy_vec, rev_id, access_groups=[]) == []
+    assert adapter.search_visual([], rev_id, access_groups=["technicians"]) == []
+
+    adapter.client.query_points.assert_not_called()
+
+
+def test_profile_mismatch_detection():
+    """RetrievalService detects and rejects mismatch between embedder and ingestion profile."""
+    mock_pg = MagicMock()
+    mock_pg.get_active_revision.return_value = {
+        "id": uuid4(),
+        "validation_report": {"embedding_profile": "dev"},
+    }
+
+    mock_target_embedder = MagicMock()
+    mock_target_embedder.profile_name = "target"
+
+    service = RetrievalService(
+        postgres=mock_pg,
+        embedder=mock_target_embedder,
+    )
+
+    with pytest.raises(EmbeddingProfileMismatchError) as exc_info:
+        service.verify_embedding_profile_compatibility("SAN-MAN-001")
+
+    assert "Embedding profile mismatch" in str(exc_info.value)
+    assert "target" in str(exc_info.value)
+    assert "dev" in str(exc_info.value)
+
+
+def test_profile_match_success():
+    """Matching embedder and ingestion profiles pass verification cleanly."""
+    mock_pg = MagicMock()
+    mock_pg.get_active_revision.return_value = {
+        "id": uuid4(),
+        "validation_report": {"embedding_profile": "dev"},
+    }
+
+    mock_dev_embedder = MagicMock()
+    mock_dev_embedder.profile_name = "dev"
+
+    service = RetrievalService(
+        postgres=mock_pg,
+        embedder=mock_dev_embedder,
+    )
+    # Does not raise
+    service.verify_embedding_profile_compatibility("SAN-MAN-001")
+
+
+def test_revalidate_elements_filtering():
+    """revalidate_elements rejects elements with mismatched revision, hash, or unauthorized access."""
+    adapter = PostgresStorageAdapter.__new__(PostgresStorageAdapter)
+    adapter.engine = MagicMock()
+
+    active_rev = UUID("11111111-1111-1111-1111-111111111111")
+    other_rev = UUID("22222222-2222-2222-2222-222222222222")
+
+    # Mock database rows returned for element IDs
+    mock_db_rows = [
+        {
+            "element_id": "EL-VALID",
+            "revision_id": active_rev,
+            "page_number": 3,
+            "content_hash_sha256": "hash_valid",
+            "access_groups": ["default", "technicians"],
+        },
+        {
+            "element_id": "EL-TAMPERED-HASH",
+            "revision_id": active_rev,
+            "page_number": 4,
+            "content_hash_sha256": "hash_db_authentic",
+            "access_groups": ["default"],
+        },
+        {
+            "element_id": "EL-SUPERSEDED",
+            "revision_id": other_rev,
+            "page_number": 5,
+            "content_hash_sha256": "hash_old",
+            "access_groups": ["default"],
+        },
+        {
+            "element_id": "EL-SUPERVISOR-ONLY",
+            "revision_id": active_rev,
+            "page_number": 6,
+            "content_hash_sha256": "hash_super",
+            "access_groups": ["supervisors"],
+        },
+    ]
+
+    mock_conn = MagicMock()
+    mock_conn.execute.return_value.mappings.return_value.all.return_value = mock_db_rows
+    adapter.engine.connect.return_value.__enter__.return_value = mock_conn
+
+    candidates = [
+        RetrievedElement(
+            element_id="EL-VALID",
+            revision_id=active_rev,
+            document_id="SAN-MAN-001",
+            page_number=3,
+            content_text="Valid text",
+            element_type=ElementType.TEXT_PARA,
+            score=0.95,
+            match_type=MatchType.DENSE_TEXT,
+            content_hash_sha256="hash_valid",
+            access_groups=["technicians"],
+        ),
+        RetrievedElement(
+            element_id="EL-TAMPERED-HASH",
+            revision_id=active_rev,
+            document_id="SAN-MAN-001",
+            page_number=4,
+            content_text="Tampered text",
+            element_type=ElementType.TEXT_PARA,
+            score=0.90,
+            match_type=MatchType.DENSE_TEXT,
+            content_hash_sha256="hash_tampered_attacker",
+            access_groups=["default"],
+        ),
+        RetrievedElement(
+            element_id="EL-SUPERSEDED",
+            revision_id=other_rev,
+            document_id="SAN-MAN-001",
+            page_number=5,
+            content_text="Old text",
+            element_type=ElementType.TEXT_PARA,
+            score=0.85,
+            match_type=MatchType.DENSE_TEXT,
+            content_hash_sha256="hash_old",
+            access_groups=["default"],
+        ),
+        RetrievedElement(
+            element_id="EL-SUPERVISOR-ONLY",
+            revision_id=active_rev,
+            document_id="SAN-MAN-001",
+            page_number=6,
+            content_text="Confidential supervisor text",
+            element_type=ElementType.TEXT_PARA,
+            score=0.88,
+            match_type=MatchType.DENSE_TEXT,
+            content_hash_sha256="hash_super",
+            access_groups=["supervisors"],
+        ),
+    ]
+
+    # Revalidate as a technician
+    revalidated = adapter.revalidate_elements(
+        candidates=candidates,
+        active_revision_id=active_rev,
+        authorized_access_groups=["technicians", "default"],
+    )
+
+    revalidated_ids = [r.element_id for r in revalidated]
+    # Only EL-VALID should pass!
+    assert revalidated_ids == ["EL-VALID"]
