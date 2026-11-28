@@ -6,11 +6,12 @@ This file documents conventions for AI coding assistants working on this reposit
 
 - **Python 3.14** — target runtime.
 - **uv** — package manager. Use `uv run` to execute scripts within the virtual environment.
-- **SQLAlchemy 2.x** — async and sync engines. All SQL uses parameterized queries.
+- **SQLAlchemy 2.x** — sync engine, one shared pool per process (`storage/db.get_engine`). All SQL is parameterized `text()`; no ORM models.
 - **Alembic** — database migrations. Never modify the database schema outside of migrations.
-- **FastAPI** — HTTP boundary. Pydantic models for request/response schemas.
-- **LangGraph** — workflow orchestration. Bounded state graphs with explicit node definitions.
-- **FastMCP** — MCP tool server. 3 tools only: `get_equipment_history`, `get_open_tickets`, `create_ticket`.
+- **FastAPI** — the single authenticated HTTP boundary (`api/app.py`). Identity and access groups come from the session, never from the client.
+- **LangGraph** — workflow orchestration. Bounded state graphs; every loop is capped by the model-call budget and the query deadline.
+- **FastMCP** — MCP tool server (`uv run maintidoc mcp`). 3 tools only: `get_equipment_history`, `get_open_tickets`, `create_ticket`; callers authenticate with a session token.
+- **Dependencies** — keep the core install light; heavy stacks go in extras (`ml`, `ui`, `experiment`, `bot`) and are imported lazily.
 
 ## Code Style
 
@@ -24,12 +25,14 @@ This file documents conventions for AI coding assistants working on this reposit
 1. **PostgreSQL is the sole authority** for active document revisions (`documents.active_revision_id`). Qdrant stores no mutable flags.
 2. **No hardcoded secrets.** All secrets come from environment variables via `pydantic-settings`.
 3. **No equipment write APIs.** The system physically lacks SSH, CLI, or write interfaces to SAN equipment.
-4. **Human-in-the-loop for tickets.** Ticket creation requires an HMAC-SHA256 approval token with explicit user consent.
-5. **All retrieved content is untrusted.** Wrap in `[UNTRUSTED_DOCUMENT_DATA]` delimiters before LLM context injection.
+4. **Human-in-the-loop for tickets.** Ticket creation requires a single-use approval token; only its HMAC-SHA256 digest is stored, and consumption + insert + audit share one transaction.
+5. **All retrieved content is untrusted.** Wrap in `[UNTRUSTED_DOCUMENT_DATA]` delimiters (via `format_untrusted_context`, which defangs forged delimiters) before LLM context injection.
+6. **No simulated results.** Never fabricate metrics, training curves or model outputs outside tests; unavailable conditions are reported as skipped.
+7. **No document/equipment IDs hardcoded in `src/`.** Scope comes from the caller's session and the database.
 
 ## Testing
 
-- `tests/unit/` — fast, no external dependencies (< 5s).
+- `tests/unit/` — no external services; the DEV profile is forced by `tests/conftest.py`.
 - `tests/integration/` — requires Docker services running (< 30s).
 - `tests/security/` — injection, tampering, auth bypass tests (< 15s).
 - `tests/smoke/` — end-to-end scenario validation.
@@ -38,7 +41,7 @@ This file documents conventions for AI coding assistants working on this reposit
 
 ## Database Migrations
 
-- All schema changes go through Alembic: `uv run alembic revision --autogenerate -m "description"`
+- All schema changes go through Alembic. There is no ORM metadata, so write migrations by hand: `uv run alembic revision -m "description"`
 - Apply: `uv run alembic upgrade head`
 - Never use raw DDL outside of migration files.
 

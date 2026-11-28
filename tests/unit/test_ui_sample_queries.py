@@ -74,11 +74,24 @@ def test_sample_query_buttons_replace_input_and_remain_editable() -> None:
         patch("maintidoc.storage.qdrant.QdrantStorageAdapter", return_value=mock_qdrant),
         patch("maintidoc.storage.minio.MinIOStorageAdapter", return_value=mock_minio),
         patch("maintidoc.security.approval.ApprovalManager", return_value=MagicMock()),
+        patch("maintidoc.security.auth.AuthService", return_value=MagicMock()),
         patch("maintidoc.mcp.server.MaintenanceMCPService", return_value=MagicMock()),
         patch("maintidoc.orchestration.graph.WorkflowOrchestrator", return_value=mock_orchestrator),
         patch("urllib.request.urlopen", return_value=mock_resp),
     ):
+        from uuid import uuid4
+
+        from maintidoc.security.auth import Principal
+
         at = AppTest.from_file(str(APP_PATH))
+        # Logged-in technician (login itself is exercised by the auth unit tests).
+        at.session_state["principal"] = Principal(
+            user_id=uuid4(),
+            username="tech-01",
+            role="technician",
+            access_groups=["default", "technicians"],
+            equipment_permissions={"SAN-LAB-2000": ["read", "ticket_create"]},
+        )
         at.run()
         assert not at.exception
         assert at.text_input(key="user_query_input").value == DEFAULT_SAMPLE_QUERY

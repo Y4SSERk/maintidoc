@@ -8,6 +8,11 @@ import re
 from maintidoc.domain.models import ElementType, ExtractedChunk
 
 
+def _suffix(idx: int) -> str:
+    """Return a stable sub-chunk suffix: a..z, then z27, z28... (never non-alphanumeric)."""
+    return chr(96 + idx) if 1 <= idx <= 26 else f"z{idx}"
+
+
 class DocumentChunker:
     """Normalizes and bounds text paragraphs to standard token/character limits."""
 
@@ -59,14 +64,14 @@ class DocumentChunker:
             sentence_len = len(sentence)
             if current_len + sentence_len > self.max_chars_per_chunk and current_parts:
                 part_text = " ".join(current_parts).strip()
-                sub_id = f"{base_chunk.element_id}-{chr(96 + sub_idx)}"  # e.g. -a, -b
+                sub_id = f"{base_chunk.element_id}-{_suffix(sub_idx)}"  # e.g. -a, -b
                 sub_chunks.append(
                     ExtractedChunk(
                         element_id=sub_id,
                         element_type=base_chunk.element_type,
                         page_number=base_chunk.page_number,
                         content_text=part_text,
-                        structured_data=base_chunk.structured_data,
+                        structured_data=dict(base_chunk.structured_data),
                         content_hash_sha256=hashlib.sha256(part_text.encode("utf-8")).hexdigest(),
                     )
                 )
@@ -80,7 +85,7 @@ class DocumentChunker:
         if current_parts:
             part_text = " ".join(current_parts).strip()
             sub_id = (
-                f"{base_chunk.element_id}-{chr(96 + sub_idx)}"
+                f"{base_chunk.element_id}-{_suffix(sub_idx)}"
                 if sub_idx > 1
                 else base_chunk.element_id
             )
@@ -90,7 +95,7 @@ class DocumentChunker:
                     element_type=base_chunk.element_type,
                     page_number=base_chunk.page_number,
                     content_text=part_text,
-                    structured_data=base_chunk.structured_data,
+                    structured_data=dict(base_chunk.structured_data),
                     content_hash_sha256=hashlib.sha256(part_text.encode("utf-8")).hexdigest(),
                 )
             )

@@ -8,8 +8,7 @@ from typing import Any
 
 import pytest
 
-from maintidoc.experiment.ablation import DevAblationRunner, MLflowExperimentLogger
-from maintidoc.experiment.fine_tuning import DevFineTuner
+from maintidoc.experiment.ablation import AblationRunner, MLflowExperimentLogger
 from maintidoc.experiment.triplet_generator import TripletGenerator, _page_to_split
 
 pytestmark = pytest.mark.integration
@@ -91,17 +90,14 @@ class TestM4TripletFromCorpus:
         dataset = TripletGenerator(seed=42).generate(elements, triplets_per_element=3)
         assert dataset.total > 0
 
-        # Dev fine-tuning
-        tuner = DevFineTuner(output_dir=str(tmp_path / "test-m4-pipeline"))
-        ft_result = tuner.train(dataset, epochs=3)
-        assert ft_result.best_val_loss < 0.70
-        assert len(ft_result.metrics_history) == 3
-
-        # Ablation
-        runner = DevAblationRunner(settings=settings)
+        # Real-pipeline ablation (dev: no fine-tuned checkpoint -> condition skipped, reported)
+        runner = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none"))
         report = runner.run(dataset)
-        assert len(report.results) == 3
-        assert report.best_condition != ""
+        assert {r.condition for r in report.results} == {"no_reranker", "pretrained_reranker"}
+        assert "finetuned_reranker" in report.metadata["conditions_skipped"]
+        for r in report.results:
+            assert 0.0 <= r.mrr_at_10 <= 1.0
+            assert r.num_queries == len(dataset.test)
 
     def test_mlflow_experiment_logging(self, settings, pg_engine, tmp_path):
         """Log a complete M4 experiment to MLflow and verify the run exists."""
@@ -109,10 +105,9 @@ class TestM4TripletFromCorpus:
 
         elements = _fetch_san_elements(pg_engine)
         dataset = TripletGenerator(seed=42).generate(elements, triplets_per_element=2)
-        ft_result = DevFineTuner(output_dir=str(tmp_path / "test-mlflow-m4")).train(
-            dataset, epochs=2
+        report = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none")).run(
+            dataset
         )
-        report = DevAblationRunner(settings=settings).run(dataset)
 
         # Log to MLflow
         logger = MLflowExperimentLogger(settings=settings)
@@ -131,7 +126,7 @@ class TestM4TripletFromCorpus:
         try:
             run_id = logger.log_experiment(
                 dataset=dataset,
-                fine_tuning_result=ft_result.to_dict(),
+                fine_tuning_result=None,
                 ablation_report=report,
                 experiment_name=exp_name,
             )

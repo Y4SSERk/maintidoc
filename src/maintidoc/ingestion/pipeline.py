@@ -1,8 +1,14 @@
-"""Two-phase document ingestion pipeline with multi-store transactional consistency."""
+"""Two-phase document ingestion pipeline with multi-store consistency.
+
+Phase 1 writes a DRAFT revision to MinIO, Qdrant and PostgreSQL and validates counts.
+Phase 2 atomically flips documents.active_revision_id in PostgreSQL. On any failure the
+draft's vectors, assets and rows are removed; the previously active revision is never touched.
+"""
 
 from __future__ import annotations
 
 import hashlib
+import logging
 import time
 import uuid
 from pathlib import Path
@@ -25,9 +31,20 @@ from maintidoc.storage.minio import MinIOStorageAdapter
 from maintidoc.storage.postgres import PostgresStorageAdapter
 from maintidoc.storage.qdrant import QdrantStorageAdapter
 
+logger = logging.getLogger(__name__)
+
+EMBED_BATCH_SIZE = 32
+
+
+def _batched_embed(fn: Any, items: list[Any], batch_size: int = EMBED_BATCH_SIZE) -> list[Any]:
+    out: list[Any] = []
+    for i in range(0, len(items), batch_size):
+        out.extend(fn(items[i : i + batch_size]))
+    return out
+
 
 class DocumentIngestionPipeline:
-    """Orchestrates end-to-end ingestion of technical manuals across PostgreSQL, Qdrant, and MinIO."""
+    """Orchestrates end-to-end ingestion of technical manuals across PostgreSQL, Qdrant, MinIO."""
 
     def __init__(
         self,
@@ -45,76 +62,76 @@ class DocumentIngestionPipeline:
         self.qdrant = qdrant or QdrantStorageAdapter(self.settings)
         self.extractor = extractor or PDFExtractor()
         self.chunker = chunker or DocumentChunker()
-        self.embedder = embedder or get_embedding_service(
-            prefer_dev=(self.settings.maintidoc_profile.value == "dev")
-        )
+        self.embedder = embedder or get_embedding_service(settings=self.settings)
+
+    @property
+    def _profile(self) -> str:
+        return str(getattr(self.embedder, "profile_name", "dev"))
 
     def ingest(
         self,
         pdf_path: str | Path,
-        document_id: str = "SAN-MAN-001",
-        revision: str = "1.1",
-        title: str = "Manuel de Maintenance SAN-LAB 2000",
-        equipment_family: str = "SAN-LAB-2000",
+        document_id: str,
+        revision: str,
+        title: str | None = None,
+        equipment_family: str | None = None,
         access_groups: list[str] | None = None,
     ) -> IngestionResult:
-        """Execute two-phase ingestion of a technical PDF manual."""
+        """Execute two-phase ingestion of a technical PDF manual.
+
+        `title` / `equipment_family` / `access_groups` default to the values already registered
+        for the document (or to the document ID / empty for a new document).
+        """
         start_time = time.perf_counter()
         path = Path(pdf_path)
         if not path.exists():
             raise FileNotFoundError(f"Source PDF does not exist: {path}")
 
-        groups = access_groups or ["default", "technicians", "supervisors"]
+        file_hash = hashlib.sha256(path.read_bytes()).hexdigest()
 
-        # 1. Compute file SHA-256
-        file_bytes = path.read_bytes()
-        file_hash = hashlib.sha256(file_bytes).hexdigest()
-
-        # 2. Idempotency Check: if identical revision is already active, return unchanged
+        # Idempotency: identical active content under the same label => no-op.
         active_rev = self.postgres.get_active_revision_by_hash(document_id, file_hash)
         if active_rev and active_rev.get("revision") == revision:
-            duration = time.perf_counter() - start_time
+            rev_uuid = UUID(str(active_rev["id"]))
             return IngestionResult(
                 document_id=document_id,
                 revision=revision,
-                revision_id=UUID(str(active_rev["id"])),
+                revision_id=rev_uuid,
                 status="unchanged",
-                element_count=self.postgres.count_elements_by_revision(UUID(str(active_rev["id"]))),
+                element_count=self.postgres.count_elements_by_revision(rev_uuid),
                 message="Identical active revision already exists. Zero rows modified.",
-                duration_seconds=duration,
+                duration_seconds=time.perf_counter() - start_time,
             )
 
-        # 3. Ensure destination storage structures exist
         self.minio.ensure_bucket()
         self.qdrant.ensure_collections()
-
-        # 4. Register document in PostgreSQL
         self.postgres.register_document(
             document_id=document_id,
             title=title,
             document_type="manual",
             equipment_family=equipment_family,
-            access_groups=groups,
+            access_groups=access_groups,
         )
+        doc = self.postgres.get_document(document_id) or {}
+        groups = list(doc.get("access_groups") or ["default"])
+        equipment_family = str(doc.get("equipment_family") or "")
 
-        # 5. Create draft revision
         minio_pdf_key = f"originals/{document_id}/{revision}/{path.name}"
+        # Raises RevisionConflictError if this label is already active with other content.
         rev_id = self.postgres.create_revision(
             document_id=document_id,
             revision=revision,
             file_hash_sha256=file_hash,
             minio_pdf_key=minio_pdf_key,
         )
+        # A reset draft may carry stale vectors/assets from a previous failed attempt.
+        self._cleanup_draft(rev_id, document_id, revision)
 
         try:
-            # 6. Extract & chunk elements
-            raw_chunks = self.extractor.extract(path)
-            chunks = self.chunker.process(raw_chunks)
+            chunks = self.chunker.process(self.extractor.extract(path))
 
-            # 7. Upload binary assets to MinIO
             self.minio.upload_file(path, minio_pdf_key, content_type="application/pdf")
             asset_count = 1
-
             for chunk in chunks:
                 if chunk.image_bytes:
                     asset_key = f"figures/{document_id}/{revision}/{chunk.element_id}.png"
@@ -122,144 +139,36 @@ class DocumentIngestionPipeline:
                     chunk.structured_data["minio_asset_key"] = asset_key
                     asset_count += 1
 
-            # 8. Separate text and visual chunks for embedding
-            text_chunks: list[ExtractedChunk] = []
-            visual_chunks: list[ExtractedChunk] = []
+            text_chunks = [c for c in chunks if c.element_type != ElementType.FIGURE]
+            visual_chunks = [c for c in chunks if c.element_type == ElementType.FIGURE]
 
-            for c in chunks:
-                if c.element_type == ElementType.FIGURE:
-                    visual_chunks.append(c)
-                else:
-                    text_chunks.append(c)
-
-            # Generate embeddings
-            text_embeddings: list[list[float]] = []
-            if text_chunks:
-                text_embeddings = self.embedder.embed_text([c.content_text for c in text_chunks])
-
-            visual_embeddings: list[list[float]] = []
-            if visual_chunks:
-                # Use image bytes if available, else caption
-                img_bytes_list = [c.image_bytes or b"" for c in visual_chunks]
-                visual_embeddings = self.embedder.embed_image(img_bytes_list)
-
-            # 9. Prepare Qdrant points
-            text_points: list[qmodels.PointStruct] = []
-            elements_data: list[dict[str, Any]] = []
-
-            for chunk, emb in zip(text_chunks, text_embeddings, strict=False):
-                point_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"{rev_id}:{chunk.element_id}")
-                text_points.append(
-                    qmodels.PointStruct(
-                        id=str(point_id),
-                        vector=emb,
-                        payload={
-                            "revision_id": str(rev_id),
-                            "document_id": document_id,
-                            "element_id": chunk.element_id,
-                            "element_type": chunk.element_type.value,
-                            "page_number": chunk.page_number,
-                            "access_groups": groups,
-                            "equipment_type": equipment_family,
-                            "content_text": chunk.content_text,
-                            "content_hash": chunk.content_hash_sha256,
-                            "embedding_profile": getattr(self.embedder, "profile_name", "dev"),
-                        },
-                    )
-                )
-
-                elements_data.append(
-                    {
-                        "revision_id": rev_id,
-                        "element_id": chunk.element_id,
-                        "element_type": chunk.element_type.value,
-                        "page_number": chunk.page_number,
-                        "content_text": chunk.content_text,
-                        "structured_data": chunk.structured_data,
-                        "content_hash_sha256": chunk.content_hash_sha256,
-                        "minio_asset_key": chunk.structured_data.get("minio_asset_key"),
-                        "qdrant_point_id": point_id,
-                        "access_groups": groups,
-                        "equipment_type": equipment_family,
-                    }
-                )
-
-            visual_points: list[qmodels.PointStruct] = []
-            for chunk, emb in zip(visual_chunks, visual_embeddings, strict=False):
-                point_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"{rev_id}:{chunk.element_id}")
-                vis_asset_key = str(chunk.structured_data.get("minio_asset_key") or "")
-                visual_points.append(
-                    qmodels.PointStruct(
-                        id=str(point_id),
-                        vector=emb,
-                        payload={
-                            "revision_id": str(rev_id),
-                            "document_id": document_id,
-                            "element_id": chunk.element_id,
-                            "element_type": chunk.element_type.value,
-                            "page_number": chunk.page_number,
-                            "access_groups": groups,
-                            "equipment_type": equipment_family,
-                            "minio_asset_key": vis_asset_key,
-                            "caption": chunk.caption,
-                            "content_text": chunk.content_text,
-                            "content_hash": chunk.content_hash_sha256,
-                            "embedding_profile": getattr(self.embedder, "profile_name", "dev"),
-                            "is_technical_diagram": chunk.structured_data.get(
-                                "is_technical_diagram", True
-                            ),
-                            "image_kind": chunk.structured_data.get(
-                                "image_kind", "technical_diagram"
-                            ),
-                        },
-                    )
-                )
-
-                elements_data.append(
-                    {
-                        "revision_id": rev_id,
-                        "element_id": chunk.element_id,
-                        "element_type": chunk.element_type.value,
-                        "page_number": chunk.page_number,
-                        "content_text": chunk.content_text,
-                        "structured_data": chunk.structured_data,
-                        "content_hash_sha256": chunk.content_hash_sha256,
-                        "minio_asset_key": vis_asset_key,
-                        "qdrant_point_id": point_id,
-                        "access_groups": groups,
-                        "equipment_type": equipment_family,
-                    }
-                )
-
-            # Upsert into Qdrant
-            if text_points:
-                self.qdrant.upsert_points(QdrantStorageAdapter.TEXT_COLLECTION, text_points)
-            if visual_points:
-                self.qdrant.upsert_points(QdrantStorageAdapter.VISUAL_COLLECTION, visual_points)
-
-            # 10. Insert elements into PostgreSQL
-            self.postgres.insert_elements(elements_data)
-
-            # 11. Integrity Validation
-            validation = self._validate_ingestion(
-                rev_id=rev_id,
-                expected_chunks=chunks,
-                minio_pdf_key=minio_pdf_key,
+            text_embeddings = _batched_embed(
+                self.embedder.embed_text, [c.content_text for c in text_chunks]
+            )
+            visual_embeddings = _batched_embed(
+                self.embedder.embed_image, [c.image_bytes or b"" for c in visual_chunks]
             )
 
-            if not validation.is_valid:
-                error_msg = f"Ingestion validation failed: {'; '.join(validation.errors)}"
-                self.postgres.mark_revision_failed(rev_id, validation.model_dump())
-                raise ValueError(error_msg)
+            text_points, text_rows = self._build_records(
+                text_chunks, text_embeddings, rev_id, document_id, equipment_family, groups
+            )
+            visual_points, visual_rows = self._build_records(
+                visual_chunks, visual_embeddings, rev_id, document_id, equipment_family, groups
+            )
 
-            # 12. Two-Phase Commit Activation
+            self.qdrant.upsert_points(QdrantStorageAdapter.TEXT_COLLECTION, text_points)
+            self.qdrant.upsert_points(QdrantStorageAdapter.VISUAL_COLLECTION, visual_points)
+            self.postgres.insert_elements(text_rows + visual_rows)
+
+            validation = self._validate_ingestion(rev_id, chunks, minio_pdf_key)
+            if not validation.is_valid:
+                raise ValueError(f"Ingestion validation failed: {'; '.join(validation.errors)}")
+
             self.postgres.activate_revision(
                 document_id=document_id,
                 revision_id=rev_id,
                 validation_report=validation.model_dump(),
             )
-
-            duration = time.perf_counter() - start_time
             return IngestionResult(
                 document_id=document_id,
                 revision=revision,
@@ -269,13 +178,83 @@ class DocumentIngestionPipeline:
                 vector_count=len(text_points) + len(visual_points),
                 asset_count=asset_count,
                 message="Revision validated and activated successfully.",
-                duration_seconds=duration,
+                duration_seconds=time.perf_counter() - start_time,
             )
 
         except Exception as e:
-            # On error, ensure revision is marked failed without altering active revision
             self.postgres.mark_revision_failed(rev_id, {"error": str(e), "failed_at": time.time()})
+            self._cleanup_draft(rev_id, document_id, revision)
             raise
+
+    def _cleanup_draft(self, rev_id: UUID, document_id: str, revision: str) -> None:
+        """Remove vectors, element rows and assets of a NON-active revision (best effort)."""
+        self.qdrant.delete_revision_everywhere(rev_id)
+        try:
+            self.postgres.delete_elements_by_revision(rev_id)
+        except Exception:
+            logger.exception("PostgreSQL cleanup failed for revision %s", rev_id)
+        for prefix in (
+            f"figures/{document_id}/{revision}/",
+            f"originals/{document_id}/{revision}/",
+        ):
+            try:
+                self.minio.delete_objects_by_prefix(prefix)
+            except Exception:
+                logger.exception("MinIO cleanup failed for prefix %s", prefix)
+
+    def _build_records(
+        self,
+        chunks: list[ExtractedChunk],
+        embeddings: list[list[float]],
+        rev_id: UUID,
+        document_id: str,
+        equipment_family: str,
+        groups: list[str],
+    ) -> tuple[list[qmodels.PointStruct], list[dict[str, Any]]]:
+        """Build Qdrant points and PostgreSQL rows for one modality."""
+        if len(chunks) != len(embeddings):
+            raise ValueError(f"Embedding count {len(embeddings)} != chunk count {len(chunks)}")
+        points: list[qmodels.PointStruct] = []
+        rows: list[dict[str, Any]] = []
+        for chunk, emb in zip(chunks, embeddings, strict=True):
+            point_id = uuid.uuid5(uuid.NAMESPACE_DNS, f"{rev_id}:{chunk.element_id}")
+            asset_key = chunk.structured_data.get("minio_asset_key")
+            payload: dict[str, Any] = {
+                "revision_id": str(rev_id),
+                "document_id": document_id,
+                "element_id": chunk.element_id,
+                "element_type": chunk.element_type.value,
+                "page_number": chunk.page_number,
+                "access_groups": groups,
+                "equipment_type": equipment_family,
+                "content_text": chunk.content_text,
+                "content_hash": chunk.content_hash_sha256,
+                "embedding_profile": self._profile,
+            }
+            if chunk.element_type == ElementType.FIGURE:
+                payload |= {
+                    "minio_asset_key": asset_key or "",
+                    "caption": chunk.caption,
+                    "is_technical_diagram": chunk.structured_data.get("is_technical_diagram", True),
+                    "image_kind": chunk.structured_data.get("image_kind", "technical_diagram"),
+                }
+            points.append(qmodels.PointStruct(id=str(point_id), vector=emb, payload=payload))
+            rows.append(
+                {
+                    "revision_id": rev_id,
+                    "element_id": chunk.element_id,
+                    "element_type": chunk.element_type.value,
+                    "page_number": chunk.page_number,
+                    "content_text": chunk.content_text,
+                    "structured_data": chunk.structured_data,
+                    "content_hash_sha256": chunk.content_hash_sha256,
+                    "minio_asset_key": asset_key,
+                    "qdrant_point_id": point_id,
+                    "access_groups": groups,
+                    "equipment_type": equipment_family,
+                }
+            )
+        return points, rows
 
     def _validate_ingestion(
         self,
@@ -283,41 +262,36 @@ class DocumentIngestionPipeline:
         expected_chunks: list[ExtractedChunk],
         minio_pdf_key: str,
     ) -> ValidationReport:
-        """Verify storage consistency across PostgreSQL, Qdrant, and MinIO before activation."""
+        """Verify storage consistency across PostgreSQL, Qdrant and MinIO before activation."""
         errors: list[str] = []
-        warnings: list[str] = []
+        expected = len(expected_chunks)
 
-        # Check PG element count
         pg_count = self.postgres.count_elements_by_revision(rev_id)
-        if pg_count != len(expected_chunks):
-            errors.append(
-                f"PostgreSQL element count mismatch: {pg_count} != {len(expected_chunks)}"
-            )
+        if pg_count != expected:
+            errors.append(f"PostgreSQL element count mismatch: {pg_count} != {expected}")
 
-        # Check Qdrant vector counts
         text_count = self.qdrant.count_revision_points(QdrantStorageAdapter.TEXT_COLLECTION, rev_id)
         visual_count = self.qdrant.count_revision_points(
             QdrantStorageAdapter.VISUAL_COLLECTION, rev_id
         )
         total_vectors = text_count + visual_count
-
-        if total_vectors != len(expected_chunks):
+        if total_vectors != expected:
             errors.append(
-                f"Qdrant point count mismatch: {total_vectors} ({text_count} text + {visual_count} visual) != {len(expected_chunks)}"
+                f"Qdrant point count mismatch: {total_vectors} "
+                f"({text_count} text + {visual_count} visual) != {expected}"
             )
 
-        # Check MinIO PDF existence
-        if not self.minio.object_exists(minio_pdf_key):
+        pdf_ok = self.minio.object_exists(minio_pdf_key)
+        if not pdf_ok:
             errors.append(f"MinIO source PDF missing: {minio_pdf_key}")
 
         return ValidationReport(
-            is_valid=(len(errors) == 0),
-            total_elements=len(expected_chunks),
+            is_valid=not errors,
+            total_elements=expected,
             text_elements=text_count,
             visual_elements=visual_count,
             vector_count=total_vectors,
-            minio_assets_verified=1 if self.minio.object_exists(minio_pdf_key) else 0,
-            embedding_profile=getattr(self.embedder, "profile_name", "dev"),
+            minio_assets_verified=int(pdf_ok),
+            embedding_profile=self._profile,
             errors=errors,
-            warnings=warnings,
         )

@@ -5,7 +5,18 @@ Provides Docker service clients for integration tests.
 
 from __future__ import annotations
 
+import os
+
 import pytest
+
+# Tests must not depend on the developer's .env profile (which may be "target" and would
+# pull real models / Ollama into "unit" tests). Real env vars override the .env file.
+# Smoke tests opt back into the configured runtime via MAINTIDOC_SMOKE_USE_ENV=1.
+if os.environ.get("MAINTIDOC_SMOKE_USE_ENV") != "1":
+    os.environ["MAINTIDOC_PROFILE"] = "dev"
+# Fail fast instead of minutes of HTTP retries when MLflow is intentionally unreachable.
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
+os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "30")
 
 
 @pytest.fixture(scope="session")

@@ -85,6 +85,6 @@ class TestLangGraphWorkflow:
         assert state.get("pending_approval") is not None
         appr = state["pending_approval"]
         assert appr["equipment_id"] == "SAN-LAB-2000"
-        assert len(appr["token"]) == 64
+        assert len(appr["token"]) >= 40
         assert appr["approval_id"] is not None
-        assert "Token d'approbation HMAC" in state["final_response"]
+        assert "Aucun ticket n'a été créé" in state["final_response"]

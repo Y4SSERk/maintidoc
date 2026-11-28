@@ -270,7 +270,7 @@ class TestRetrievalIncrement1:
         candidates_a = [genuine, forged_hash, superseded_rev]
         revalidated_a = pg.revalidate_elements(
             candidates=candidates_a,
-            active_revision_id=active_rev_id,
+            active_revision_ids=active_rev_id,
             authorized_access_groups=["technicians", "default"],
         )
         assert len(revalidated_a) == 1, f"Expected 1 valid candidate, got {len(revalidated_a)}"
@@ -281,7 +281,7 @@ class TestRetrievalIncrement1:
         # (PostgreSQL groups are ['default', 'technicians', 'supervisors']; caller only has 'admin_only')
         revalidated_b = pg.revalidate_elements(
             candidates=[genuine],
-            active_revision_id=active_rev_id,
+            active_revision_ids=active_rev_id,
             authorized_access_groups=["admin_only"],
         )
         assert len(revalidated_b) == 0, "Caller without matching group must receive no results"

@@ -1,54 +1,56 @@
-"""Cryptographic human-in-the-loop approval token manager and ticket idempotency."""
+"""Human-in-the-loop approval tokens and ticket idempotency.
+
+Protocol:
+1. A proposal creates an approval row and returns a random single-use token to the
+   requesting user only. The database stores HMAC-SHA256(secret, approval_id|content_hash|token):
+   a database leak reveals no usable token, and the digest binds the token to the exact ticket
+   content (equipment, title, description).
+2. Creation re-computes the digest from the submitted content + token and consumes the
+   approval in the SAME transaction as the ticket insert (no consumed-but-not-created state).
+"""
 
 from __future__ import annotations
 
 import hashlib
 import hmac
+import secrets
 from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
-from sqlalchemy import create_engine, text
+from sqlalchemy import text
 
 from maintidoc.config import Settings, get_settings
+from maintidoc.storage.db import get_engine
 
 if TYPE_CHECKING:
-    from sqlalchemy.engine import Engine
+    from sqlalchemy.engine import Connection, Engine
 
 
 def compute_content_hash(equipment_id: str, title: str, description: str) -> str:
-    """Compute deterministic SHA-256 hash of the proposed ticket content."""
+    """Deterministic SHA-256 of the proposed ticket content."""
     payload = f"{equipment_id.strip().upper()}|{title.strip()}|{description.strip()}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def compute_idempotency_hash(equipment_id: str, title: str, content_hash: str) -> str:
-    """Compute deterministic idempotency hash to enforce unique ticket submission."""
+    """Deterministic idempotency key: one open ticket per identical content and equipment."""
     payload = f"{equipment_id.strip().upper()}|{title.strip()}|{content_hash}"
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
-def sign_approval_token(
-    secret_key: str,
-    approval_id: UUID,
-    content_hash: str,
-    expires_at_iso: str,
-) -> str:
-    """Generate HMAC-SHA256 signature for approval token."""
-    message = f"{approval_id}|{content_hash}|{expires_at_iso}"
-    return hmac.new(
-        secret_key.encode("utf-8"),
-        message.encode("utf-8"),
-        hashlib.sha256,
-    ).hexdigest()
+def sign_approval_token(secret_key: str, approval_id: UUID, content_hash: str, token: str) -> str:
+    """HMAC-SHA256 digest binding a token to one approval and one exact ticket content."""
+    message = f"{approval_id}|{content_hash}|{token}"
+    return hmac.new(secret_key.encode(), message.encode(), hashlib.sha256).hexdigest()
 
 
 class ApprovalManager:
-    """Manages cryptographic approval requests, token verification, and single-use consumption."""
+    """Issues approval tokens and atomically verifies/consumes them."""
 
     def __init__(self, settings: Settings | None = None, engine: Engine | None = None) -> None:
         self.settings = settings or get_settings()
-        self.engine = engine or create_engine(self.settings.postgres_dsn, pool_pre_ping=True)
+        self.engine = engine or get_engine(self.settings)
         self.secret_key = self.settings.approval_secret_key
 
     def create_approval_request(
@@ -60,44 +62,85 @@ class ApprovalManager:
         description: str,
         ttl_seconds: int = 300,
     ) -> tuple[UUID, str]:
-        """Create an approval request and generate a signed HMAC-SHA256 token.
-
-        Returns:
-            Tuple of (approval_id, hmac_token).
-        """
+        """Create an approval request. Returns (approval_id, token); the token is never stored."""
         approval_id = uuid4()
+        token = secrets.token_urlsafe(32)
         content_hash = compute_content_hash(equipment_id, title, description)
-        expires_at = datetime.now(UTC) + timedelta(seconds=ttl_seconds)
-        expires_at_iso = expires_at.isoformat()
-
-        token = sign_approval_token(
-            secret_key=self.secret_key,
-            approval_id=approval_id,
-            content_hash=content_hash,
-            expires_at_iso=expires_at_iso,
-        )
-
-        stmt = text(
-            """
-            INSERT INTO approvals (id, user_id, equipment_id, action, content_hash, hmac_signature, expires_at, consumed)
-            VALUES (:id, :user_id, :eq_id, :action, :content_hash, :hmac_sig, :expires_at, false)
-            """
-        )
         with self.engine.begin() as conn:
             conn.execute(
-                stmt,
+                text(
+                    """
+                    INSERT INTO approvals (id, user_id, equipment_id, action, content_hash,
+                                           hmac_signature, expires_at, consumed)
+                    VALUES (:id, :user_id, :eq_id, :action, :content_hash, :digest,
+                            :expires_at, false)
+                    """
+                ),
                 {
                     "id": approval_id,
                     "user_id": user_id,
                     "eq_id": equipment_id.strip().upper(),
                     "action": action,
                     "content_hash": content_hash,
-                    "hmac_sig": token,
-                    "expires_at": expires_at,
+                    "digest": sign_approval_token(
+                        self.secret_key, approval_id, content_hash, token
+                    ),
+                    "expires_at": datetime.now(UTC) + timedelta(seconds=ttl_seconds),
                 },
             )
-
         return approval_id, token
+
+    def consume_in_transaction(
+        self,
+        conn: Connection,
+        approval_id: UUID,
+        token: str,
+        user_id: UUID,
+        equipment_id: str,
+        action: str,
+        title: str,
+        description: str,
+    ) -> bool:
+        """Verify and consume an approval inside the caller's transaction (row-locked).
+
+        If the caller's transaction rolls back, the approval stays unconsumed.
+        """
+        content_hash = compute_content_hash(equipment_id, title, description)
+        row = (
+            conn.execute(
+                text(
+                    """
+                    SELECT user_id, equipment_id, action, content_hash, hmac_signature,
+                           expires_at > NOW() AS is_live, consumed
+                    FROM approvals WHERE id = :id FOR UPDATE
+                    """
+                ),
+                {"id": approval_id},
+            )
+            .mappings()
+            .first()
+        )
+        if (
+            not row
+            or row["consumed"]
+            or not row["is_live"]
+            or row["user_id"] != user_id
+            or row["equipment_id"] != equipment_id.strip().upper()
+            or row["action"] != action
+            or row["content_hash"] != content_hash
+        ):
+            return False
+        expected = sign_approval_token(self.secret_key, approval_id, content_hash, token)
+        if not hmac.compare_digest(row["hmac_signature"], expected):
+            return False
+        res = conn.execute(
+            text(
+                "UPDATE approvals SET consumed = true, consumed_at = NOW() "
+                "WHERE id = :id AND consumed = false"
+            ),
+            {"id": approval_id},
+        )
+        return res.rowcount == 1
 
     def verify_and_consume_approval(
         self,
@@ -109,66 +152,8 @@ class ApprovalManager:
         title: str,
         description: str,
     ) -> bool:
-        """Verify the HMAC signature, expiration, and parameters, then atomically consume the token.
-
-        Guarantees single-use consumption: once consumed, the token can never be reused.
-        """
-        expected_content_hash = compute_content_hash(equipment_id, title, description)
-
+        """Standalone verify+consume (own transaction)."""
         with self.engine.begin() as conn:
-            # Select and lock the approval record FOR UPDATE
-            select_stmt = text(
-                """
-                SELECT id, user_id, equipment_id, action, content_hash, hmac_signature, expires_at, consumed
-                FROM approvals
-                WHERE id = :id
-                FOR UPDATE
-                """
+            return self.consume_in_transaction(
+                conn, approval_id, token, user_id, equipment_id, action, title, description
             )
-            row = conn.execute(select_stmt, {"id": approval_id}).mappings().first()
-            if not row:
-                return False
-
-            # Check consumed status
-            if row["consumed"]:
-                return False
-
-            # Check expiration
-            expires_at: datetime = row["expires_at"]
-            if expires_at.tzinfo is None:
-                expires_at = expires_at.replace(tzinfo=UTC)
-            now_utc = datetime.now(UTC)
-            if now_utc > expires_at:
-                return False
-
-            # Check matching user, equipment, action, and content hash
-            if (
-                row["user_id"] != user_id
-                or row["equipment_id"] != equipment_id.strip().upper()
-                or row["action"] != action
-                or row["content_hash"] != expected_content_hash
-            ):
-                return False
-
-            # Cryptographic HMAC verification using constant-time comparison
-            expected_token = sign_approval_token(
-                secret_key=self.secret_key,
-                approval_id=approval_id,
-                content_hash=expected_content_hash,
-                expires_at_iso=expires_at.isoformat(),
-            )
-            if not hmac.compare_digest(row["hmac_signature"], token) or not hmac.compare_digest(
-                token, expected_token
-            ):
-                return False
-
-            # Atomically mark as consumed
-            update_stmt = text(
-                """
-                UPDATE approvals
-                SET consumed = true, consumed_at = NOW()
-                WHERE id = :id AND consumed = false
-                """
-            )
-            res = conn.execute(update_stmt, {"id": approval_id})
-            return res.rowcount == 1

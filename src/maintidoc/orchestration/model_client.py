@@ -9,13 +9,22 @@ import urllib.request
 from typing import Any, Protocol
 
 from maintidoc.config import Settings, get_settings
+from maintidoc.text_utils import STOPWORDS
+
+# Reasoning models (e.g. Qwen3) may emit hidden reasoning; it must never reach the user.
+_THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 class ModelClient(Protocol):
     """Protocol for LLM generation clients across dev and production targets."""
 
-    def generate(self, messages: list[dict[str, str]], system_prompt: str | None = None) -> str:
-        """Generate text completion from conversation messages and optional system prompt."""
+    def generate(
+        self,
+        messages: list[dict[str, str]],
+        system_prompt: str | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        """Generate a completion; `timeout` bounds the call to the query's remaining budget."""
         ...
 
 
@@ -47,7 +56,12 @@ class DevMockModelClient:
     and synthesizes an evidence-grounded response citing exact provenance.
     """
 
-    def generate(self, messages: list[dict[str, str]], system_prompt: str | None = None) -> str:
+    def generate(
+        self,
+        messages: list[dict[str, str]],
+        system_prompt: str | None = None,
+        timeout: float | None = None,
+    ) -> str:
         """Generate structured, evidence-grounded response from retrieved document blocks."""
         prompt_text = ""
         for m in reversed(messages):
@@ -76,33 +90,8 @@ class DevMockModelClient:
 
         # Rank evidence blocks by overlap with query codes/keywords so most relevant appear first
         query_upper = prompt_text.upper()
-        stopwords = {
-            "the",
-            "and",
-            "for",
-            "are",
-            "what",
-            "how",
-            "can",
-            "with",
-            "this",
-            "that",
-            "from",
-            "les",
-            "des",
-            "une",
-            "que",
-            "qui",
-            "dans",
-            "pour",
-            "sur",
-            "avec",
-            "est",
-            "sont",
-            "par",
-        }
         query_words = {
-            w for w in re.findall(r"\w+", prompt_text.lower()) if len(w) > 2 and w not in stopwords
+            w for w in re.findall(r"\w+", prompt_text.lower()) if len(w) > 2 and w not in STOPWORDS
         }
 
         def _relevance_key(block: tuple[str, str, str]) -> tuple[int, int]:
@@ -133,8 +122,6 @@ class DevMockModelClient:
         for cit, raw_type, content in sorted_blocks[:3]:
             el_type = raw_type.strip() or "evidence"
             cleaned_content = " ".join(content.strip().split())
-            if re.search(r"\bFC\b", cleaned_content) and "Fibre Channel" not in cleaned_content:
-                cleaned_content = re.sub(r"\bFC\b", "FC (Fibre Channel)", cleaned_content, count=1)
             if len(cleaned_content) > 280:
                 cleaned_content = f"{cleaned_content[:277]}..."
             lines.append(f"- **[{el_type}]** {cleaned_content} {cit}")
@@ -214,8 +201,13 @@ class OllamaModelClient:
                     f"Pull it first: `ollama pull {self.model}`"
                 )
 
-    def generate(self, messages: list[dict[str, str]], system_prompt: str | None = None) -> str:
-        """Call Ollama /api/chat endpoint."""
+    def generate(
+        self,
+        messages: list[dict[str, str]],
+        system_prompt: str | None = None,
+        timeout: float | None = None,
+    ) -> str:
+        """Call Ollama /api/chat (non-streaming), bounded by the remaining query budget."""
         url = f"{self.base_url}/api/chat"
         formatted_messages: list[dict[str, str]] = []
         if system_prompt:
@@ -226,6 +218,7 @@ class OllamaModelClient:
             "model": self.model,
             "messages": formatted_messages,
             "stream": False,
+            "think": False,
             "options": {
                 "num_predict": 384,
                 "temperature": 0.2,
@@ -240,10 +233,11 @@ class OllamaModelClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(req, timeout=self.generate_timeout) as resp:
+            effective = min(self.generate_timeout, timeout) if timeout else self.generate_timeout
+            with urllib.request.urlopen(req, timeout=max(1.0, effective)) as resp:
                 result: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
                 msg = result.get("message", {})
-                return str(msg.get("content", ""))
+                return _THINK_BLOCK.sub("", str(msg.get("content", ""))).strip()
         except Exception as e:
             raise RuntimeError(f"Ollama generation failed at {url}: {e}") from e
 

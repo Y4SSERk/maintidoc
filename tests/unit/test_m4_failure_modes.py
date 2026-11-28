@@ -10,7 +10,7 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from maintidoc.experiment.ablation import DevAblationRunner, TargetAblationRunner
+from maintidoc.experiment.ablation import AblationRunner, TargetAblationRunner
 from maintidoc.experiment.fine_tuning import TargetFineTuner
 from maintidoc.experiment.triplet_generator import TripletDataset, TripletGenerator
 from maintidoc.retrieval.reranker import (
@@ -112,9 +112,9 @@ class TestNoOpRerankerService:
 
 
 class TestEmptyEvaluationDataset:
-    def test_dev_ablation_empty_dataset(self) -> None:
+    def test_ablation_empty_dataset(self) -> None:
         empty_ds = TripletDataset(train=[], val=[], test=[])
-        report = DevAblationRunner().run(empty_ds)
+        report = AblationRunner().run(empty_ds)
         assert "error" in report.metadata
         assert len(report.results) == 0
 

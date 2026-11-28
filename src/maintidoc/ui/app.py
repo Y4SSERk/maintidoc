@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
+import html
 import urllib.request
 from io import BytesIO
 from pathlib import Path
 from typing import Any
-from uuid import UUID
 
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
@@ -15,13 +15,12 @@ from maintidoc.config import Profile, get_settings
 from maintidoc.mcp.server import MaintenanceMCPService
 from maintidoc.orchestration.graph import WorkflowOrchestrator
 from maintidoc.security.approval import ApprovalManager
+from maintidoc.security.auth import AuthError, AuthService, Principal
 from maintidoc.storage.minio import MinIOStorageAdapter
 from maintidoc.storage.postgres import PostgresStorageAdapter
 from maintidoc.storage.qdrant import QdrantStorageAdapter
 
-SEEDED_TECH_ID = UUID("a0000000-0000-0000-0000-000000000001")
-SEEDED_EQUIPMENT_ID = "SAN-LAB-2000"
-DOC_ID = "SAN-MAN-001"
+esc = html.escape  # every user/DB-controlled value inside unsafe_allow_html MUST be escaped
 ALLOWED_IMAGE_EXTENSIONS: tuple[str, ...] = ("png", "jpg", "jpeg", "webp")
 MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB per image
 DEFAULT_SAMPLE_QUERY = "What are the remediation steps for critical alert AL-01 on SAN-LAB 2000?"
@@ -249,6 +248,7 @@ def get_maintidoc_services(profile: Profile = Profile.DEV) -> dict[str, Any]:
         approval_manager=approval_mgr,
     )
     return {
+        "auth": AuthService(settings, engine=postgres.engine),
         "settings": settings,
         "postgres": postgres,
         "qdrant": qdrant,
@@ -265,7 +265,7 @@ def check_services_health(services: dict[str, Any]) -> dict[str, bool]:
 
     # 1. PostgreSQL: verify active revision or relational connectivity
     try:
-        services["postgres"].get_active_revision(DOC_ID)
+        services["postgres"].engine.connect().close()
         status["postgres"] = True
     except Exception:
         status["postgres"] = False
@@ -381,11 +381,38 @@ def format_table_data(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return formatted
 
 
+def render_login(services: dict[str, Any]) -> None:
+    """Authenticate against PostgreSQL users (scrypt); no anonymous access."""
+    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
+    st.title("MaintiDoc - Connexion")
+    with st.form("login"):
+        username = st.text_input("Utilisateur")
+        password = st.text_input("Mot de passe", type="password")
+        submitted = st.form_submit_button("Se connecter", type="primary")
+    if submitted:
+        try:
+            token, principal = services["auth"].login(username, password)
+        except AuthError:
+            st.error("Identifiants invalides.")
+            return
+        st.session_state["principal"] = principal
+        st.session_state["session_token"] = token
+        st.rerun()
+    st.caption(
+        "Accounts are provisioned by an administrator: `uv run maintidoc set-password <user>`."
+    )
+
+
 def main() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
     # Pass the active profile so each profile gets its own cached service set.
     _active_profile = get_settings().maintidoc_profile
     services = get_maintidoc_services(_active_profile)
+    principal: Principal | None = st.session_state.get("principal")
+    if principal is None:
+        render_login(services)
+        return
+    equipment_choices = sorted(principal.equipment_permissions) or ["-"]
     health = check_services_health(services)
 
     # -----------------------------------------------------------------------
@@ -452,21 +479,24 @@ def main() -> None:
 
         st.divider()
         st.markdown(
-            '<div style="font-weight: 600; font-size: 0.9rem; color: #F1F5F9;">'
-            "Technician Session</div>",
+            '<div style="font-weight: 600; font-size: 0.9rem; color: #F1F5F9;">Session</div>',
             unsafe_allow_html=True,
         )
         st.markdown(
             f"""
             <div style="font-size: 0.85rem; color: #94A3B8; line-height: 1.5; margin-top: 0.25rem;">
-                <strong style="color: #F1F5F9;">User ID:</strong> tech-01<br>
-                <strong style="color: #F1F5F9;">Clearance:</strong> Level 2 (Technician)<br>
-                <strong style="color: #F1F5F9;">Target Equipment:</strong> {SEEDED_EQUIPMENT_ID}<br>
-                <strong style="color: #F1F5F9;">Repository:</strong> {DOC_ID} (Rev 1.1)
+                <strong style="color: #F1F5F9;">User:</strong> {esc(principal.username)}<br>
+                <strong style="color: #F1F5F9;">Role:</strong> {esc(principal.role)}<br>
+                <strong style="color: #F1F5F9;">Access groups:</strong> {esc(", ".join(principal.access_groups))}
             </div>
             """,
             unsafe_allow_html=True,
         )
+        equipment_id = st.selectbox("Equipment", equipment_choices, key="equipment_id")
+        if st.button("Log out", key="btn_logout"):
+            services["auth"].logout(st.session_state.pop("session_token", ""))
+            st.session_state.pop("principal", None)
+            st.rerun()
 
         st.divider()
         st.markdown(
@@ -493,7 +523,7 @@ def main() -> None:
         <div class="main-header">
             <h1 class="main-title">Decision Support System for SAN Maintenance</h1>
             <div class="main-subtitle">
-                Documentation intelligence, multimodal diagnostics, and traceability for array {SEEDED_EQUIPMENT_ID}
+                Documentation intelligence, multimodal diagnostics, and traceability for array {esc(equipment_id)}
             </div>
         </div>
         """,
@@ -522,8 +552,8 @@ def main() -> None:
         )
         st.write(
             "Submit a technical inquiry regarding components, alerts, or procedures "
-            f"for array {SEEDED_EQUIPMENT_ID}. Evidence is retrieved from the authoritative "
-            f"repository ({DOC_ID}) using hybrid search (full-text, semantic, diagrams)."
+            f"for array {equipment_id}. Evidence is retrieved from every active document "
+            "you are authorized to read, using hybrid search (full-text, semantic, diagrams)."
         )
 
         if "user_query_input" not in st.session_state:
@@ -584,9 +614,9 @@ def main() -> None:
                         state = dict(
                             services["orchestrator"].run(
                                 query=user_query,
-                                user_id=SEEDED_TECH_ID,
-                                access_groups=["default", "technicians"],
-                                equipment_id=SEEDED_EQUIPMENT_ID,
+                                user_id=principal.user_id,
+                                access_groups=principal.access_groups,
+                                equipment_id=equipment_id,
                                 images=valid_image_bytes or None,
                             )
                         )
@@ -601,9 +631,9 @@ def main() -> None:
                             f"""
                             <div class="security-banner">
                                 <div class="security-title">Security Refusal — Autonomous Operation Prohibited</div>
-                                <div class="security-text">{refusal_msg}</div>
+                                <div class="security-text">{esc(refusal_msg)}</div>
                                 <div style="font-size: 0.8rem; color: #991b1b; margin-top: 0.5rem;">
-                                    <strong>Enforced Rule:</strong> {reason}
+                                    <strong>Enforced Rule:</strong> {esc(reason)}
                                 </div>
                             </div>
                             """,
@@ -734,7 +764,7 @@ def main() -> None:
         )
         st.write(
             "Querying the technical maintenance registry via FastMCP protocol. "
-            f"Under review equipment: **{SEEDED_EQUIPMENT_ID}**."
+            f"Under review equipment: **{equipment_id}**."
         )
 
         col_h1, col_h2 = st.columns(2)
@@ -744,7 +774,7 @@ def main() -> None:
                 key="btn_load_history",
                 width="stretch",
             ):
-                history = services["mcp_svc"].get_equipment_history(SEEDED_EQUIPMENT_ID)
+                history = services["mcp_svc"].get_equipment_history(equipment_id)
                 st.session_state["mcp_history_data"] = history
 
         with col_h2:
@@ -753,7 +783,7 @@ def main() -> None:
                 key="btn_load_open_tickets",
                 width="stretch",
             ):
-                open_tickets = services["mcp_svc"].get_open_tickets(SEEDED_EQUIPMENT_ID)
+                open_tickets = services["mcp_svc"].get_open_tickets(equipment_id)
                 st.session_state["mcp_open_tickets_data"] = open_tickets
 
         if "mcp_history_data" in st.session_state:
@@ -810,10 +840,13 @@ def main() -> None:
             help="Provide symptoms, target component, and technical justification.",
         )
 
-        if st.button("Generate Approval Request", key="btn_gen_approval"):
+        can_create = principal.can(equipment_id, "ticket_create")
+        if not can_create:
+            st.info(f"Your account has no ticket_create permission on {equipment_id}.")
+        if can_create and st.button("Generate Approval Request", key="btn_gen_approval"):
             appr_id, token = services["approval_mgr"].create_approval_request(
-                user_id=SEEDED_TECH_ID,
-                equipment_id=SEEDED_EQUIPMENT_ID,
+                user_id=principal.user_id,
+                equipment_id=equipment_id,
                 action="create_ticket",
                 title=t_title,
                 description=t_desc,
@@ -838,10 +871,10 @@ def main() -> None:
                 f"""
                 <div class="citation-card" style="border-left: 4px solid #3B82F6;">
                     <div style="font-size: 0.85rem; color: #94A3B8; line-height: 1.5;">
-                        <strong style="color: #F1F5F9;">Request ID:</strong> <code>{st.session_state["pending_approval_id"]}</code><br>
-                        <strong style="color: #F1F5F9;">HMAC-SHA256 Token:</strong> <code>{st.session_state["pending_approval_token"]}</code><br>
-                        <strong style="color: #F1F5F9;">Bound Equipment:</strong> {SEEDED_EQUIPMENT_ID}<br>
-                        <strong style="color: #F1F5F9;">Title:</strong> {st.session_state["pending_title"]}
+                        <strong style="color: #F1F5F9;">Request ID:</strong> <code>{esc(st.session_state["pending_approval_id"])}</code><br>
+                        <strong style="color: #F1F5F9;">Bound Equipment:</strong> {esc(equipment_id)}<br>
+                        <strong style="color: #F1F5F9;">Title:</strong> {esc(st.session_state["pending_title"])}<br>
+                        <strong style="color: #F1F5F9;">Description:</strong> {esc(st.session_state["pending_desc"])}
                     </div>
                 </div>
                 """,
@@ -856,12 +889,12 @@ def main() -> None:
 
             if confirm_btn:
                 res = services["mcp_svc"].create_ticket(
-                    equipment_id=SEEDED_EQUIPMENT_ID,
+                    equipment_id=equipment_id,
                     title=st.session_state["pending_title"],
                     description=st.session_state["pending_desc"],
                     approval_token=st.session_state["pending_approval_token"],
                     approval_id=st.session_state["pending_approval_id"],
-                    user_id=str(SEEDED_TECH_ID),
+                    user_id=principal.user_id,
                 )
                 if res.get("status_code") == "created":
                     st.success(
@@ -898,18 +931,24 @@ def main() -> None:
                 unsafe_allow_html=True,
             )
             try:
-                active_rev = services["postgres"].get_active_revision(DOC_ID)
-                if active_rev:
-                    info_data = {
-                        "Document": active_rev["document_id"],
-                        "Active Revision": active_rev["revision"],
-                        "Status": active_rev["status"],
-                        "UUID Identifier": str(active_rev["id"]),
-                        "Activation Date": str(active_rev.get("activated_at")),
-                    }
-                    st.dataframe([info_data], width="stretch")
+                docs = services["postgres"].list_documents()
+                st.dataframe(
+                    [
+                        {
+                            "Document": d["document_id"],
+                            "Title": d["title"],
+                            "Active Revision": d["revision"],
+                            "UUID Identifier": str(d["revision_id"]),
+                        }
+                        for d in docs
+                    ],
+                    width="stretch",
+                )
+                active = [d for d in docs if d["revision_id"]]
+                if active:
+                    active_rev = {"id": active[0]["revision_id"]}
                 else:
-                    st.warning(f"No active revision found for document {DOC_ID}.")
+                    st.warning("No active document revision found.")
             except Exception as e:
                 st.error(f"Error reading relational repository: {e}")
 

@@ -11,7 +11,6 @@ def test_default_dev_profile():
     assert settings.effective_max_model_calls == 2
     assert settings.effective_query_timeout == 120
     assert "postgresql+psycopg2://" in settings.postgres_dsn
-    assert "postgresql+asyncpg://" in settings.postgres_async_dsn
 
 
 def test_target_profile():

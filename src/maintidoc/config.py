@@ -9,6 +9,7 @@ from __future__ import annotations
 from enum import StrEnum
 from functools import cached_property
 
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
 
@@ -37,7 +38,7 @@ class Settings(BaseSettings):
     postgres_host: str = "localhost"
     postgres_port: int = 5432
     postgres_user: str = "maintidoc"
-    postgres_password: str = "changeme_pg"
+    postgres_password: str = Field(default="changeme_pg", repr=False)
     postgres_db: str = "maintidoc"
 
     # --- Qdrant ---
@@ -47,7 +48,7 @@ class Settings(BaseSettings):
     # --- MinIO ---
     minio_endpoint: str = "localhost:9000"
     minio_access_key: str = "maintidoc"
-    minio_secret_key: str = "changeme_minio"
+    minio_secret_key: str = Field(default="changeme_minio", repr=False)
     minio_secure: bool = False
 
     # --- MLflow ---
@@ -61,13 +62,37 @@ class Settings(BaseSettings):
     ollama_model: str = "llama3.2"
 
     # --- Security Secrets ---
-    secret_key: str = "changeme_secret_key"
-    approval_secret_key: str = "changeme_approval_key"
-    internal_service_secret: str = "changeme_internal_secret"
+    approval_secret_key: str = Field(default="changeme_approval_key", repr=False)
+    # Lifetime of API session tokens (hours).
+    session_ttl_hours: int = 12
+
+    # --- Telemetry ---
+    log_level: str = "INFO"
+    log_json: bool = False
 
     # --- Budget Limits (optional overrides) ---
     max_model_calls: int | None = None
     query_timeout_seconds: int | None = None
+
+    @model_validator(mode="after")
+    def _reject_default_secrets_in_target(self) -> Settings:
+        """Refuse to start the TARGET profile with placeholder or weak secrets."""
+        if self.maintidoc_profile != Profile.TARGET:
+            return self
+        weak = [
+            name
+            for name in ("postgres_password", "minio_secret_key", "approval_secret_key")
+            if str(getattr(self, name)).startswith("changeme")
+        ]
+        if len(self.approval_secret_key) < 32 and "approval_secret_key" not in weak:
+            weak.append("approval_secret_key (min 32 chars)")
+        if weak:
+            raise ValueError(
+                "TARGET profile refuses default/weak secrets: "
+                + ", ".join(weak)
+                + '. Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"'
+            )
+        return self
 
     # ---- Derived Properties ----
 
@@ -80,21 +105,6 @@ class Settings(BaseSettings):
         """
         return URL.create(
             drivername="postgresql+psycopg2",
-            username=self.postgres_user,
-            password=self.postgres_password,
-            host=self.postgres_host,
-            port=self.postgres_port,
-            database=self.postgres_db,
-        ).render_as_string(hide_password=False)
-
-    @cached_property
-    def postgres_async_dsn(self) -> str:
-        """Asynchronous PostgreSQL DSN (asyncpg).
-
-        Uses ``URL.create`` to safely percent-encode credentials.
-        """
-        return URL.create(
-            drivername="postgresql+asyncpg",
             username=self.postgres_user,
             password=self.postgres_password,
             host=self.postgres_host,

@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import MatchType, RetrievedElement
 from maintidoc.storage.postgres import extract_technical_identifiers
+from maintidoc.text_utils import STOPWORDS
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder
@@ -32,6 +33,24 @@ class RerankerService(Protocol):
         ...
 
 
+def _as_reranked(scored: list[tuple[float, RetrievedElement]]) -> list[RetrievedElement]:
+    """Return copies of candidates carrying their rerank score and provenance of the old score."""
+    return [
+        cand.model_copy(
+            update={
+                "score": score,
+                "match_type": MatchType.RERANKED,
+                "structured_data": {
+                    **cand.structured_data,
+                    "original_score": cand.score,
+                    "rerank_score": score,
+                },
+            }
+        )
+        for score, cand in scored
+    ]
+
+
 class NoOpRerankerService:
     """Pass-through reranker preserving candidate order (pure RRF baseline).
 
@@ -51,39 +70,7 @@ class NoOpRerankerService:
         return candidates[:top_k]
 
 
-_STOPWORDS = frozenset(
-    {
-        "the",
-        "and",
-        "for",
-        "are",
-        "what",
-        "with",
-        "this",
-        "that",
-        "from",
-        "how",
-        "can",
-        "les",
-        "des",
-        "une",
-        "que",
-        "qui",
-        "dans",
-        "pour",
-        "sur",
-        "avec",
-        "est",
-        "sont",
-        "par",
-        "pas",
-        "plus",
-        "faire",
-        "cas",
-        "quelles",
-        "quels",
-    }
-)
+_STOPWORDS = STOPWORDS
 
 
 class FastDevRerankerService:
@@ -144,31 +131,7 @@ class FastDevRerankerService:
 
         top_candidates = scored[:top_k]
 
-        reranked_elements: list[RetrievedElement] = []
-        for score, cand in top_candidates:
-            merged_structured = dict(cand.structured_data)
-            merged_structured["original_score"] = cand.score
-            merged_structured["rerank_score"] = score
-
-            reranked_elements.append(
-                RetrievedElement(
-                    element_id=cand.element_id,
-                    revision_id=cand.revision_id,
-                    document_id=cand.document_id,
-                    page_number=cand.page_number,
-                    content_text=cand.content_text,
-                    element_type=cand.element_type,
-                    score=score,
-                    match_type=MatchType.RERANKED,
-                    content_hash_sha256=cand.content_hash_sha256,
-                    minio_asset_key=cand.minio_asset_key,
-                    access_groups=list(cand.access_groups),
-                    equipment_type=cand.equipment_type,
-                    structured_data=merged_structured,
-                )
-            )
-
-        return reranked_elements
+        return _as_reranked(top_candidates)
 
 
 class SentenceTransformerRerankerService:
@@ -214,31 +177,7 @@ class SentenceTransformerRerankerService:
         scored.sort(key=lambda pair: (-pair[0], pair[1].page_number, pair[1].element_id))
         top_candidates = scored[:top_k]
 
-        reranked_elements: list[RetrievedElement] = []
-        for score, cand in top_candidates:
-            merged_structured = dict(cand.structured_data)
-            merged_structured["original_score"] = cand.score
-            merged_structured["rerank_score"] = score
-
-            reranked_elements.append(
-                RetrievedElement(
-                    element_id=cand.element_id,
-                    revision_id=cand.revision_id,
-                    document_id=cand.document_id,
-                    page_number=cand.page_number,
-                    content_text=cand.content_text,
-                    element_type=cand.element_type,
-                    score=score,
-                    match_type=MatchType.RERANKED,
-                    content_hash_sha256=cand.content_hash_sha256,
-                    minio_asset_key=cand.minio_asset_key,
-                    access_groups=list(cand.access_groups),
-                    equipment_type=cand.equipment_type,
-                    structured_data=merged_structured,
-                )
-            )
-
-        return reranked_elements
+        return _as_reranked(top_candidates)
 
 
 class FineTunedRerankerService:

@@ -96,9 +96,8 @@ def test_qdrant_empty_access_groups_returns_empty():
 def test_profile_mismatch_detection():
     """RetrievalService detects and rejects mismatch between embedder and ingestion profile."""
     mock_pg = MagicMock()
-    mock_pg.get_active_revision.return_value = {
-        "id": uuid4(),
-        "validation_report": {"embedding_profile": "dev"},
+    mock_pg.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
     }
 
     mock_target_embedder = MagicMock()
@@ -110,7 +109,7 @@ def test_profile_mismatch_detection():
     )
 
     with pytest.raises(EmbeddingProfileMismatchError) as exc_info:
-        service.verify_embedding_profile_compatibility("SAN-MAN-001")
+        service.resolve_scope(["technicians"], ["SAN-MAN-001"])
 
     assert "Embedding profile mismatch" in str(exc_info.value)
     assert "target" in str(exc_info.value)
@@ -120,9 +119,8 @@ def test_profile_mismatch_detection():
 def test_profile_match_success():
     """Matching embedder and ingestion profiles pass verification cleanly."""
     mock_pg = MagicMock()
-    mock_pg.get_active_revision.return_value = {
-        "id": uuid4(),
-        "validation_report": {"embedding_profile": "dev"},
+    mock_pg.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
     }
 
     mock_dev_embedder = MagicMock()
@@ -133,7 +131,7 @@ def test_profile_match_success():
         embedder=mock_dev_embedder,
     )
     # Does not raise
-    service.verify_embedding_profile_compatibility("SAN-MAN-001")
+    service.resolve_scope(["technicians"], ["SAN-MAN-001"])
 
 
 def test_revalidate_elements_filtering():
@@ -234,7 +232,7 @@ def test_revalidate_elements_filtering():
     # Revalidate as a technician
     revalidated = adapter.revalidate_elements(
         candidates=candidates,
-        active_revision_id=active_rev,
+        active_revision_ids=active_rev,
         authorized_access_groups=["technicians", "default"],
     )
 

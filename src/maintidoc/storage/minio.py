@@ -7,6 +7,7 @@ from datetime import timedelta
 from pathlib import Path
 
 from minio import Minio
+from minio.deleteobjects import DeleteObject
 
 from maintidoc.config import Settings, get_settings
 
@@ -24,12 +25,16 @@ class MinIOStorageAdapter:
             secret_key=self.settings.minio_secret_key,
             secure=self.settings.minio_secure,
         )
+        self._ensured_buckets: set[str] = set()
 
     def ensure_bucket(self, bucket_name: str | None = None) -> None:
         """Ensure the specified bucket exists."""
         bucket = bucket_name or self.BUCKET_DOCUMENTS
+        if bucket in self._ensured_buckets:
+            return
         if not self.client.bucket_exists(bucket):
             self.client.make_bucket(bucket)
+        self._ensured_buckets.add(bucket)
 
     def upload_file(
         self,
@@ -106,11 +111,16 @@ class MinIOStorageAdapter:
             response.release_conn()
 
     def delete_objects_by_prefix(self, prefix: str, bucket_name: str | None = None) -> int:
-        """Delete all objects matching a prefix (used during failed revision cleanup)."""
+        """Delete all objects under a prefix in one batched request (failed-revision cleanup)."""
         bucket = bucket_name or self.BUCKET_DOCUMENTS
-        objects = self.client.list_objects(bucket_name=bucket, prefix=prefix, recursive=True)
-        count = 0
-        for obj in objects:
-            self.client.remove_object(bucket_name=bucket, object_name=obj.object_name)
-            count += 1
-        return count
+        to_delete = [
+            DeleteObject(obj.object_name)
+            for obj in self.client.list_objects(bucket_name=bucket, prefix=prefix, recursive=True)
+            if obj.object_name
+        ]
+        if not to_delete:
+            return 0
+        errors = list(self.client.remove_objects(bucket_name=bucket, delete_object_list=to_delete))
+        if errors:
+            raise RuntimeError(f"MinIO deletion failed for {len(errors)} object(s) under {prefix}")
+        return len(to_delete)

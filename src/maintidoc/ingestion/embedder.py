@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import warnings
+from functools import lru_cache
 from typing import Any, Protocol
 
 import numpy as np
+
+from maintidoc.config import Profile, Settings, get_settings
 
 
 class EmbeddingService(Protocol):
@@ -223,35 +225,42 @@ class SentenceTransformerEmbeddingService:
         return self._validate_and_normalize(raw_list)
 
     def _validate_and_normalize(self, embeddings_list: list[list[float]]) -> list[list[float]]:
-        """Strictly validate dimension and L2 normalization before vectors reach storage.
+        """Strictly validate dimension and L2-normalize before vectors reach storage.
 
         Raises ValueError if any vector does not match target_dim (no silent truncation/padding).
         """
-        result: list[list[float]] = []
-        for emb in embeddings_list:
-            if len(emb) != self.target_dim:
-                raise ValueError(
-                    f"Embedding dimension mismatch: expected {self.target_dim}, got {len(emb)}. "
-                    "Target profile forbids silent padding or truncation."
-                )
-            norm = math.sqrt(sum(x * x for x in emb))
-            if norm == 0.0:
-                raise ValueError("Zero-norm embedding vector encountered; cannot L2 normalize.")
-            # Renormalize to guarantee unit length within numerical tolerance
-            result.append([x / norm for x in emb])
+        arr = np.asarray(embeddings_list, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != self.target_dim:
+            got = arr.shape[1] if arr.ndim == 2 else arr.shape
+            raise ValueError(
+                f"Embedding dimension mismatch: expected {self.target_dim}, got {got}. "
+                "Target profile forbids silent padding or truncation."
+            )
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        if np.any(norms == 0.0):
+            raise ValueError("Zero-norm embedding vector encountered; cannot L2 normalize.")
+        result: list[list[float]] = (arr / norms).tolist()
         return result
 
 
-def get_embedding_service(prefer_dev: bool = True) -> EmbeddingService:
-    """Factory creating the appropriate embedding service.
+@lru_cache(maxsize=1)
+def _shared_target_service() -> SentenceTransformerEmbeddingService:
+    """One process-wide target embedder so ingestion and retrieval share loaded weights."""
+    return SentenceTransformerEmbeddingService()
 
-    When prefer_dev=True (default), returns FastDevEmbeddingService for fast,
-    deterministic, offline local development and test execution.
 
-    When prefer_dev=False (TARGET profile), instantiates SentenceTransformerEmbeddingService.
-    If the target model cannot be loaded, raises the underlying exception immediately to prevent
-    silent substitution of simulated embeddings in production pipelines.
+def get_embedding_service(
+    prefer_dev: bool | None = None, settings: Settings | None = None
+) -> EmbeddingService:
+    """Factory creating the embedding service for the active profile.
+
+    prefer_dev overrides the profile; otherwise the profile comes from settings. The target
+    service raises immediately on model-loading failure: simulated embeddings are never
+    silently substituted in production pipelines.
     """
+    if prefer_dev is None:
+        cfg = settings or get_settings()
+        prefer_dev = cfg.maintidoc_profile == Profile.DEV
     if prefer_dev:
         return FastDevEmbeddingService()
-    return SentenceTransformerEmbeddingService()
+    return _shared_target_service()

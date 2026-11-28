@@ -14,6 +14,11 @@ from maintidoc.retrieval.reranker import FastDevRerankerService
 from maintidoc.ui.app import load_visual_asset_bytes
 
 
+def _rows(rows: list[dict]) -> list[dict]:
+    """DB rows as returned by PostgresStorageAdapter.get_elements_by_ids (with doc/revision)."""
+    return [{"document_id": "SAN-MAN-001", "revision": "1.1", **r} for r in rows]
+
+
 def _make_el(
     element_id: str,
     content_text: str,
@@ -138,16 +143,21 @@ def test_citation_verifier_distinguishes_no_citations_vs_verified_vs_ungrounded(
     mock_pg = MagicMock()
     mock_pg.get_active_revision.return_value = {"id": uuid4(), "revision": "1.1"}
     verifier = CitationVerifier(postgres=mock_pg)
-    verifier._fetch_elements_by_ids = MagicMock(  # type: ignore[method-assign]
-        return_value=[
-            {
-                "element_id": "P05-TAB01-R01",
-                "page_number": 5,
-                "content_text": "AL-01: FC link down.",
-                "structured_data": {},
-            }
-        ]
+    mock_pg.get_elements_by_ids = MagicMock(
+        return_value=_rows(
+            [
+                {
+                    "element_id": "P05-TAB01-R01",
+                    "page_number": 5,
+                    "content_text": "AL-01: FC link down.",
+                    "structured_data": {},
+                }
+            ]
+        )
     )
+    mock_pg.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1"}
+    }
 
     rep_none = verifier.verify_citations("No citations in this answer.")
     assert rep_none.verification_status == "no_citations"

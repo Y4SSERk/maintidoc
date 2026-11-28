@@ -275,33 +275,13 @@ class TestTargetFineTunerMocked:
 
 
 class TestGetAblationRunnerFactory:
-    def test_dev_profile_returns_dev_runner(self) -> None:
-        from unittest.mock import MagicMock
+    def test_single_real_runner_for_every_profile(self) -> None:
+        from maintidoc.config import Profile, Settings
+        from maintidoc.experiment.ablation import AblationRunner, get_ablation_runner
 
-        from maintidoc.experiment.ablation import DevAblationRunner, get_ablation_runner
-
-        mock_settings = MagicMock()
-        mock_settings.maintidoc_profile.value = "dev"
-
-        from maintidoc.config import Profile
-
-        mock_settings.maintidoc_profile = Profile.DEV
-
-        runner = get_ablation_runner(settings=mock_settings)
-        assert isinstance(runner, DevAblationRunner)
-
-    def test_target_profile_returns_target_runner(self) -> None:
-        from unittest.mock import MagicMock
-
-        from maintidoc.experiment.ablation import TargetAblationRunner, get_ablation_runner
-
-        mock_settings = MagicMock()
-        from maintidoc.config import Profile
-
-        mock_settings.maintidoc_profile = Profile.TARGET
-
-        runner = get_ablation_runner(settings=mock_settings)
-        assert isinstance(runner, TargetAblationRunner)
+        runner = get_ablation_runner(settings=Settings(maintidoc_profile=Profile.DEV))
+        assert isinstance(runner, AblationRunner)
+        assert runner.access_groups == ["default", "technicians", "supervisors"]
 
 
 # ---------------------------------------------------------------------------

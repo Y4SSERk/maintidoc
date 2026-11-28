@@ -41,7 +41,6 @@ def test_dev_mock_model_client_synthesizes_response_with_citations():
     response = client.generate(messages)
     assert "AL-01" in response
     assert "[DOC: SAN-MAN-001 REV: 1.1 PAGE: 5 ELEM: P05-TAB01-R01]" in response
-    assert "Fibre Channel" in response
 
 
 def test_get_model_client_returns_dev_mock():

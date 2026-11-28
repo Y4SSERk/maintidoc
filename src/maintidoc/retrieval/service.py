@@ -1,21 +1,48 @@
-"""Retrieval coordination service enforcing PostgreSQL authority, profile isolation, and revalidation."""
+"""Hybrid retrieval: PostgreSQL authority, profile isolation, parallel channels, revalidation.
+
+Per query, the set of active revisions visible to the caller is resolved ONCE from
+PostgreSQL (`RetrievalScope`); every channel searches exactly that scope, so a concurrent
+revision switch cannot mix revisions inside one answer.
+"""
 
 from __future__ import annotations
 
-import re
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 from uuid import UUID
 
-from maintidoc.config import Settings, get_settings
-from maintidoc.domain.models import (
-    EmbeddingProfileMismatchError,
-    RetrievedElement,
-)
+from maintidoc.config import Profile, Settings, get_settings
+from maintidoc.domain.models import EmbeddingProfileMismatchError, RetrievedElement
 from maintidoc.ingestion.embedder import EmbeddingService, get_embedding_service
 from maintidoc.retrieval.citation import CitationReport, CitationVerifier, format_untrusted_context
 from maintidoc.retrieval.fusion import reciprocal_rank_fusion
 from maintidoc.retrieval.reranker import RerankerService, get_reranker_service
 from maintidoc.storage.postgres import PostgresStorageAdapter, extract_technical_identifiers
 from maintidoc.storage.qdrant import QdrantStorageAdapter
+from maintidoc.text_utils import content_terms, strip_accents
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+# Channel weights for Reciprocal Rank Fusion.
+W_LEXICAL, W_DENSE, W_EXACT, W_TEXT_VISUAL, W_IMAGE = 1.0, 1.0, 1.5, 0.8, 1.2
+RRF_K = 60
+
+_EXECUTOR = ThreadPoolExecutor(max_workers=4, thread_name_prefix="retrieval")
+
+
+@dataclass(frozen=True)
+class RetrievalScope:
+    """Active revisions (resolved once from PostgreSQL) that a query may read."""
+
+    revision_ids: list[UUID]
+    labels: dict[UUID, str] = field(default_factory=dict)  # revision_id -> revision label
+    documents: dict[UUID, str] = field(default_factory=dict)  # revision_id -> document_id
+
+    @property
+    def is_empty(self) -> bool:
+        return not self.revision_ids
 
 
 class RetrievalService:
@@ -31,369 +58,283 @@ class RetrievalService:
         citation_verifier: CitationVerifier | None = None,
     ) -> None:
         self.settings = settings or get_settings()
+        is_dev = self.settings.maintidoc_profile == Profile.DEV
         self.postgres = postgres or PostgresStorageAdapter(self.settings)
         self.qdrant = qdrant or QdrantStorageAdapter(self.settings)
-        self.embedder = embedder or get_embedding_service(
-            prefer_dev=(self.settings.maintidoc_profile.value == "dev")
-        )
-        self.reranker = reranker or get_reranker_service(
-            settings=self.settings,
-            prefer_dev=(self.settings.maintidoc_profile.value == "dev"),
-        )
+        self.embedder = embedder or get_embedding_service(prefer_dev=is_dev)
+        self.reranker = reranker or get_reranker_service(settings=self.settings, prefer_dev=is_dev)
         self.citation_verifier = citation_verifier or CitationVerifier(postgres=self.postgres)
 
-    def resolve_active_revision_id(self, document_id: str = "SAN-MAN-001") -> UUID:
-        """Resolve the authoritative active revision UUID from PostgreSQL.
+    # ------------------------------------------------------------------ scope
 
-        PostgreSQL is the sole authority for active revision state.
-        Raises ValueError if document does not exist or has no active revision.
+    def resolve_scope(
+        self,
+        access_groups: list[str] | None = None,
+        document_ids: list[str] | None = None,
+        check_profile: bool = True,
+    ) -> RetrievalScope:
+        """Resolve the active revisions readable by `access_groups` in a single query.
+
+        Raises EmbeddingProfileMismatchError if a revision was ingested with another
+        embedding profile than the query embedder (vectors would be incomparable).
         """
+        revs = self.postgres.get_active_revisions(document_ids, access_groups)
+        if check_profile:
+            current = getattr(self.embedder, "profile_name", "dev")
+            for rev_id, info in revs.items():
+                ingested = info.get("embedding_profile") or "dev"
+                if ingested != current:
+                    raise EmbeddingProfileMismatchError(
+                        f"Embedding profile mismatch: query embedder profile '{current}' does not "
+                        f"match revision {rev_id} ({info['document_id']}) ingestion profile "
+                        f"'{ingested}'."
+                    )
+        return RetrievalScope(
+            revision_ids=list(revs),
+            labels={k: str(v["revision"]) for k, v in revs.items()},
+            documents={k: str(v["document_id"]) for k, v in revs.items()},
+        )
+
+    def resolve_active_revision_id(self, document_id: str) -> UUID:
+        """Resolve the authoritative active revision UUID of one document."""
         active_rev = self.postgres.get_active_revision(document_id)
         if not active_rev or not active_rev.get("id"):
             raise ValueError(f"Document '{document_id}' has no active revision in PostgreSQL.")
         return UUID(str(active_rev["id"]))
 
-    def verify_embedding_profile_compatibility(
+    def _scope(
         self,
-        document_id: str = "SAN-MAN-001",
-        revision_id: UUID | None = None,
-    ) -> None:
-        """Verify that query embedder's profile matches the revision's ingestion profile.
+        scope: RetrievalScope | None,
+        document_id: str | None,
+        access_groups: list[str] | None,
+    ) -> RetrievalScope:
+        if scope is not None:
+            return scope
+        return self.resolve_scope(access_groups, [document_id] if document_id else None)
 
-        Raises EmbeddingProfileMismatchError if there is a mismatch.
-        """
-        rev_id = revision_id or self.resolve_active_revision_id(document_id)
-        active_rev = self.postgres.get_active_revision(document_id)
-        if not active_rev:
-            raise ValueError(f"Document '{document_id}' has no active revision.")
-
-        val_report = active_rev.get("validation_report") or {}
-        ingested_profile = val_report.get("embedding_profile", "dev")
-        current_profile = getattr(self.embedder, "profile_name", "dev")
-
-        if current_profile != ingested_profile:
-            raise EmbeddingProfileMismatchError(
-                f"Embedding profile mismatch: Query embedder profile '{current_profile}' "
-                f"does not match revision {rev_id} ingestion profile '{ingested_profile}'."
-            )
+    # ------------------------------------------------------------------ channels
 
     def search_lexical(
         self,
         query: str,
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         access_groups: list[str] | None = None,
         limit: int = 10,
+        scope: RetrievalScope | None = None,
     ) -> list[RetrievedElement]:
-        """Execute French full-text search against active document elements in PostgreSQL."""
+        """French full-text search against active elements in PostgreSQL."""
         if not access_groups or not query.strip():
             return []
-
-        active_rev_id = self.resolve_active_revision_id(document_id)
-        return self.postgres.search_lexical(
-            query=query,
-            revision_id=active_rev_id,
-            access_groups=access_groups,
-            limit=limit,
-        )
+        sc = self._scope(scope, document_id, access_groups)
+        return self.postgres.search_lexical(query, sc.revision_ids, access_groups, limit)
 
     def search_exact_identifiers(
         self,
         query_or_codes: str | list[str],
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         access_groups: list[str] | None = None,
         limit: int = 10,
+        scope: RetrievalScope | None = None,
     ) -> list[RetrievedElement]:
-        """Execute exact technical identifier matching (e.g. AL-01, B03, FC-SW01)."""
+        """Exact technical identifier matching (e.g. AL-01, B03, FC-SW01)."""
         if not access_groups:
             return []
-
-        if isinstance(query_or_codes, str):
-            codes = extract_technical_identifiers(query_or_codes)
-        else:
-            codes = [c.strip().upper() for c in query_or_codes if c.strip()]
-
+        codes = (
+            extract_technical_identifiers(query_or_codes)
+            if isinstance(query_or_codes, str)
+            else [c.strip().upper() for c in query_or_codes if c.strip()]
+        )
         if not codes:
             return []
-
-        active_rev_id = self.resolve_active_revision_id(document_id)
-        return self.postgres.search_exact_identifiers(
-            identifiers=codes,
-            revision_id=active_rev_id,
-            access_groups=access_groups,
-            limit=limit,
-        )
+        sc = self._scope(scope, document_id, access_groups)
+        return self.postgres.search_exact_identifiers(codes, sc.revision_ids, access_groups, limit)
 
     def search_dense_text(
         self,
         query: str,
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         access_groups: list[str] | None = None,
         limit: int = 10,
+        scope: RetrievalScope | None = None,
     ) -> list[RetrievedElement]:
-        """Search text_chunks in Qdrant and revalidate returned candidates against PostgreSQL."""
+        """Dense text search in Qdrant (revalidated against PostgreSQL when called directly)."""
         if not access_groups or not query.strip():
             return []
-
-        active_rev_id = self.resolve_active_revision_id(document_id)
-        self.verify_embedding_profile_compatibility(document_id, active_rev_id)
-
-        query_vector = self.embedder.embed_text([query])[0]
-        raw_candidates = self.qdrant.search_text(
-            query_vector=query_vector,
-            revision_id=active_rev_id,
-            access_groups=access_groups,
-            limit=limit,
-        )
-
-        # Revalidate candidates against PostgreSQL sole authority
-        return self.postgres.revalidate_elements(
-            candidates=raw_candidates,
-            active_revision_id=active_rev_id,
-            authorized_access_groups=access_groups,
-        )
+        sc = self._scope(scope, document_id, access_groups)
+        if sc.is_empty:
+            return []
+        vector = self.embedder.embed_text([query])[0]
+        hits = self.qdrant.search_text(vector, sc.revision_ids, access_groups, limit)
+        if scope is not None:  # inside search_hybrid: revalidated once after fusion
+            return hits
+        return self.postgres.revalidate_elements(hits, sc.revision_ids, access_groups)
 
     def search_visual(
         self,
         query_or_image: str | bytes,
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         access_groups: list[str] | None = None,
         limit: int = 5,
         is_technical_only: bool = True,
+        scope: RetrievalScope | None = None,
     ) -> list[RetrievedElement]:
-        """Search visual_elements in Qdrant (text-to-figure or photo-to-figure)."""
-        if not access_groups:
+        """Text-to-figure or photo-to-figure search in Qdrant visual_elements."""
+        if not access_groups or not query_or_image:
             return []
-
-        active_rev_id = self.resolve_active_revision_id(document_id)
-        self.verify_embedding_profile_compatibility(document_id, active_rev_id)
-
-        if isinstance(query_or_image, str):
-            if not query_or_image.strip():
-                return []
-            query_vector = self.embedder.embed_text_for_visual([query_or_image])[0]
-        else:
-            if not query_or_image:
-                return []
-            query_vector = self.embedder.embed_image([query_or_image])[0]
-
-        raw_candidates = self.qdrant.search_visual(
-            query_vector=query_vector,
-            revision_id=active_rev_id,
-            access_groups=access_groups,
-            limit=limit,
-            is_technical_only=is_technical_only,
+        if isinstance(query_or_image, str) and not query_or_image.strip():
+            return []
+        sc = self._scope(scope, document_id, access_groups)
+        if sc.is_empty:
+            return []
+        vector = (
+            self.embedder.embed_text_for_visual([query_or_image])[0]
+            if isinstance(query_or_image, str)
+            else self.embedder.embed_image([query_or_image])[0]
         )
-
-        return self.postgres.revalidate_elements(
-            candidates=raw_candidates,
-            active_revision_id=active_rev_id,
-            authorized_access_groups=access_groups,
+        hits = self.qdrant.search_visual(
+            vector, sc.revision_ids, access_groups, limit, is_technical_only
         )
+        if scope is not None:
+            return hits
+        return self.postgres.revalidate_elements(hits, sc.revision_ids, access_groups)
+
+    # ------------------------------------------------------------------ hybrid
 
     def search_hybrid(
         self,
         query: str,
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         access_groups: list[str] | None = None,
         limit_per_channel: int = 10,
         top_k_rerank: int = 3,
         include_visual: bool = False,
         query_images: list[bytes] | None = None,
+        document_ids: list[str] | None = None,
+        scope: RetrievalScope | None = None,
     ) -> list[RetrievedElement]:
-        """Execute end-to-end hybrid multimodal retrieval with RRF and cross-encoder reranking.
+        """End-to-end hybrid multimodal retrieval.
 
-        Sequence:
-        1. Access group fail-safe check (empty access_groups or empty text+images -> []).
-        2. Resolve active revision UUID from PostgreSQL sole authority.
-        3. Verify embedding profile compatibility.
-        4. Multi-channel retrieval:
-           - Lexical FTS (PostgreSQL plainto_tsquery French + ts_rank) when text query is provided
-           - Dense text search (Qdrant text_chunks 1024d) when text query is provided
-           - Exact technical codes (PostgreSQL regex / element_id match) when text query is provided
-           - (Optional) Text-to-visual technical diagrams (Qdrant visual_elements)
-           - (Optional) Image-to-visual technical diagrams via Jina CLIP v2 (Qdrant visual_elements)
-        5. Reciprocal Rank Fusion (RRF k=60) combining all candidate channels.
-        6. Cross-Encoder reranking selecting top_k_rerank verified passages (preserved RRF order for image-only).
-        7. Revalidate final candidates against PostgreSQL active revision authority.
+        1. Fail closed on empty access groups or empty text+images.
+        2. Resolve the scope (active revisions visible to the caller) once.
+        3. Run channels in parallel: lexical FTS, dense text, exact codes, text->figure,
+           image->figure.
+        4. Weighted Reciprocal Rank Fusion (k=60).
+        5. Revalidate fused candidates against PostgreSQL in one query.
+        6. Cross-encoder rerank (text) or keep RRF order (image-only); abstain when a
+           text-only query has no lexical/code grounding signal.
         """
         has_text = bool(query and query.strip())
-        valid_images: list[bytes] = []
-        for img in query_images or []:
-            if isinstance(img, tuple) and len(img) == 2 and isinstance(img[1], bytes):
-                valid_images.append(img[1])
-            elif isinstance(img, bytes) and img:
-                valid_images.append(img)
-        if not access_groups or (not has_text and not valid_images):
+        images = [img for img in (query_images or []) if isinstance(img, bytes) and img]
+        if not access_groups or (not has_text and not images):
             return []
 
-        active_rev_id = self.resolve_active_revision_id(document_id)
-        self.verify_embedding_profile_compatibility(document_id, active_rev_id)
-
-        # 1-3. Text retrieval channels (when text query is present)
-        lexical_candidates: list[RetrievedElement] = []
-        dense_candidates: list[RetrievedElement] = []
-        exact_candidates: list[RetrievedElement] = []
-        if has_text:
-            lexical_candidates = self.search_lexical(
-                query=query,
-                document_id=document_id,
-                access_groups=access_groups,
-                limit=limit_per_channel,
-            )
-            dense_candidates = self.search_dense_text(
-                query=query,
-                document_id=document_id,
-                access_groups=access_groups,
-                limit=limit_per_channel,
-            )
-            exact_candidates = self.search_exact_identifiers(
-                query_or_codes=query,
-                document_id=document_id,
-                access_groups=access_groups,
-                limit=limit_per_channel,
-            )
-
-        # 4. Assemble channels for RRF
-        ranked_channels: list[list[RetrievedElement]] = []
-        weights: list[float] = []
-
-        if lexical_candidates:
-            ranked_channels.append(lexical_candidates)
-            weights.append(1.0)
-
-        if dense_candidates:
-            ranked_channels.append(dense_candidates)
-            weights.append(1.0)
-
-        if exact_candidates:
-            # Exact technical code matches are given high confidence in fusion
-            ranked_channels.append(exact_candidates)
-            weights.append(1.5)
-
-        if include_visual and has_text:
-            visual_candidates = self.search_visual(
-                query_or_image=query,
-                document_id=document_id,
-                access_groups=access_groups,
-                limit=3,
-                is_technical_only=True,
-            )
-            if visual_candidates:
-                ranked_channels.append(visual_candidates)
-                weights.append(0.8)
-
-        for img_bytes in valid_images:
-            img_visual_candidates = self.search_visual(
-                query_or_image=img_bytes,
-                document_id=document_id,
-                access_groups=access_groups,
-                limit=limit_per_channel,
-                is_technical_only=True,
-            )
-            if img_visual_candidates:
-                ranked_channels.append(img_visual_candidates)
-                weights.append(1.2)
-
-        if not ranked_channels:
+        docs = document_ids or ([document_id] if document_id else None)
+        sc = scope or self.resolve_scope(access_groups, docs)
+        if sc.is_empty:
             return []
 
-        # 5. Reciprocal Rank Fusion (k=60)
-        fused = reciprocal_rank_fusion(
-            ranked_lists=ranked_channels,
-            weights=weights,
-            k=60,
-            limit=limit_per_channel * 2,
+        n = limit_per_channel
+        groups = access_groups
+        revs = sc.revision_ids
+        # 1) Model inference runs sequentially in THIS thread: torch models are neither
+        #    thread-safe to lazily load nor faster when run concurrently on CPU.
+        text_vec = self.embedder.embed_text([query])[0] if has_text else None
+        text_visual_vec = (
+            self.embedder.embed_text_for_visual([query])[0] if has_text and include_visual else None
         )
+        image_vecs = self.embedder.embed_image(images) if images else []
 
-        # 6. Cross-encoder reranking (text queries) or preserve visual RRF order (image-only)
+        # 2) Only I/O-bound searches (PostgreSQL, Qdrant) run in parallel.
+        jobs: list[tuple[float, Callable[[], list[RetrievedElement]]]] = []
         if has_text:
-            reranked = self.reranker.rerank(
-                query=query,
-                candidates=fused,
-                top_k=top_k_rerank,
-            )
-            # When uploaded images were provided alongside text, ensure top visual evidence is preserved
-            if valid_images and not any(el.minio_asset_key for el in reranked):
-                top_visual = next((el for el in fused if el.minio_asset_key), None)
-                if top_visual is not None:
-                    reranked = [*reranked[: max(0, top_k_rerank - 1)], top_visual]
-
-            # Abstain on text-only queries when no lexical or exact-code match was found
-            # and none of the dense-only candidates share meaningful query terms or codes.
-            if not valid_images and not lexical_candidates and not exact_candidates:
-                import unicodedata
-
-                def _strip_accents(text: str) -> str:
-                    return "".join(
-                        c
-                        for c in unicodedata.normalize("NFD", text)
-                        if unicodedata.category(c) != "Mn"
+            jobs += [
+                (W_LEXICAL, lambda: self.postgres.search_lexical(query, revs, groups, n)),
+                (W_DENSE, lambda: self.qdrant.search_text(text_vec or [], revs, groups, n)),
+                (W_EXACT, lambda: self.search_exact_identifiers(query, None, groups, n, sc)),
+            ]
+            if text_visual_vec is not None:
+                jobs.append(
+                    (
+                        W_TEXT_VISUAL,
+                        lambda: self.qdrant.search_visual(text_visual_vec, revs, groups, 3, True),
                     )
-
-                query_codes = set(extract_technical_identifiers(query))
-                query_terms = {
-                    _strip_accents(t)
-                    for t in re.findall(r"\w+", query.lower())
-                    if len(t) > 2
-                    and t
-                    not in {
-                        "the",
-                        "and",
-                        "for",
-                        "are",
-                        "what",
-                        "how",
-                        "can",
-                        "with",
-                        "this",
-                        "that",
-                        "from",
-                        "les",
-                        "des",
-                        "une",
-                        "que",
-                        "qui",
-                        "dans",
-                        "pour",
-                        "sur",
-                        "avec",
-                        "est",
-                        "sont",
-                        "par",
-                    }
-                }
-                has_grounding_signal = any(
-                    any(code in el.content_text.upper() for code in query_codes)
-                    or any(term in _strip_accents(el.content_text.lower()) for term in query_terms)
-                    for el in reranked
                 )
-                if not has_grounding_signal:
-                    return []
-        else:
-            reranked = fused[:top_k_rerank]
+        for vec in image_vecs:
+            jobs.append(
+                (W_IMAGE, lambda vec=vec: self.qdrant.search_visual(vec, revs, groups, n, True))  # type: ignore[misc]
+            )
 
-        # 7. Final PostgreSQL revalidation
-        return self.postgres.revalidate_elements(
-            candidates=reranked,
-            active_revision_id=active_rev_id,
-            authorized_access_groups=access_groups,
+        futures = [(w, _EXECUTOR.submit(fn)) for w, fn in jobs]
+        channels = [(w, f.result()) for w, f in futures]
+        exact = channels[2][1] if has_text else []
+        non_empty = [(w, c) for w, c in channels if c]
+        if not non_empty:
+            return []
+
+        fused = reciprocal_rank_fusion(
+            ranked_lists=[c for _, c in non_empty],
+            weights=[w for w, _ in non_empty],
+            k=RRF_K,
+            limit=n * 2,
         )
+        fused = self.postgres.revalidate_elements(fused, sc.revision_ids, access_groups)
+        if not fused:
+            return []
 
-    def format_context(self, elements: list[RetrievedElement]) -> str:
-        """Format retrieved elements into [UNTRUSTED_DOCUMENT_DATA] delimited context."""
-        active_rev = self.postgres.get_active_revision("SAN-MAN-001")
-        revision_label = active_rev.get("revision", "1.1") if active_rev else "1.1"
-        return format_untrusted_context(elements, revision_label=revision_label)
+        if not has_text:
+            return fused[:top_k_rerank]
+
+        reranked = self.reranker.rerank(query=query, candidates=fused, top_k=top_k_rerank)
+        # With uploaded photos, keep the best visual match visible even if text rerank drops it.
+        if images and not any(el.minio_asset_key for el in reranked):
+            top_visual = next((el for el in fused if el.minio_asset_key), None)
+            if top_visual is not None:
+                reranked = [*reranked[: max(0, top_k_rerank - 1)], top_visual]
+
+        if not images and not exact and not self._has_grounding(query, reranked):
+            return []  # abstain: evidence shares no code and too few query terms
+        return reranked
+
+    @staticmethod
+    def _has_grounding(query: str, elements: list[RetrievedElement]) -> bool:
+        """True if one element contains a query code, or most of the query's content terms.
+
+        With OR-semantics lexical search, a single generic word can match; requiring term
+        coverage (half of the terms, at least one) keeps out-of-domain questions from being "answered".
+        """
+        codes = set(extract_technical_identifiers(query))
+        terms = content_terms(query)
+        needed = max(1, len(terms) // 2)
+        for el in elements:
+            upper = el.content_text.upper()
+            if any(c in upper for c in codes):
+                return True
+            norm = strip_accents(el.content_text.lower())
+            if terms and sum(t[:5] in norm for t in terms) >= needed:
+                return True
+        return False
+
+    # ------------------------------------------------------------------ context & citations
+
+    def format_context(
+        self, elements: list[RetrievedElement], scope: RetrievalScope | None = None
+    ) -> str:
+        """Format elements into [UNTRUSTED_DOCUMENT_DATA] context with per-revision labels."""
+        if scope is None and elements:
+            revs = self.postgres.get_active_revisions(list({e.document_id for e in elements}))
+            labels = {k: str(v["revision"]) for k, v in revs.items()}
+        else:
+            labels = scope.labels if scope else {}
+        return format_untrusted_context(elements, revision_label=labels)
 
     def verify_citations(
         self,
         text: str,
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
+        scope: RetrievalScope | None = None,
     ) -> CitationReport:
-        """Verify citations in text against active document revision in PostgreSQL."""
-        active_rev_id = self.resolve_active_revision_id(document_id)
+        """Verify citations in text against the active revisions in PostgreSQL."""
+        rev_ids = scope.revision_ids if scope else None
         return self.citation_verifier.verify_citations(
-            text=text,
-            document_id=document_id,
-            active_revision_id=active_rev_id,
+            text=text, document_id=document_id, active_revision_ids=rev_ids
         )

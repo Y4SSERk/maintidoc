@@ -14,6 +14,27 @@ from PIL import Image
 from maintidoc.domain.models import ElementType, ExtractedChunk
 
 
+def ensure_unique_element_ids(chunks: list[ExtractedChunk]) -> list[ExtractedChunk]:
+    """Guarantee element_id uniqueness within a revision.
+
+    Element IDs key both PostgreSQL rows and deterministic Qdrant point IDs, so a collision
+    would silently overwrite a vector. Duplicates get a page prefix, then a numeric suffix.
+    """
+    seen: set[str] = set()
+    for chunk in chunks:
+        candidate = chunk.element_id
+        if candidate in seen:
+            candidate = f"P{chunk.page_number:02d}-{chunk.element_id}"
+            n = 2
+            while candidate in seen:
+                candidate = f"P{chunk.page_number:02d}-{chunk.element_id}-{n}"
+                n += 1
+            chunk.structured_data.setdefault("original_element_id", chunk.element_id)
+            chunk.element_id = candidate
+        seen.add(candidate)
+    return chunks
+
+
 class PDFExtractor:
     """Extracts structured text paragraphs, table rows, and figures from PDF technical manuals."""
 
@@ -42,7 +63,7 @@ class PDFExtractor:
         finally:
             doc.close()
 
-        return chunks
+        return ensure_unique_element_ids(chunks)
 
     def _process_page(self, page: pymupdf.Page, page_number: int) -> list[ExtractedChunk]:
         """Process a single PDF page extracting tables, text blocks, and figures."""
@@ -129,8 +150,9 @@ class PDFExtractor:
 
         page_text = page.get_text()
 
-        # Find figure label on page, e.g. FIG-04
-        fig_refs = re.findall(r"FIG-\d+", page_text)
+        # Prefer the label *defined* on this page ("FIG-04 : caption"), not one merely mentioned.
+        defined = re.findall(r"^\s*(FIG-\d+)\s*[:\-\u2013]", page_text, re.MULTILINE)
+        fig_refs = defined or re.findall(r"FIG-\d+", page_text)
         is_technical = bool(fig_refs)
         default_fig_id = fig_refs[0] if is_technical else f"FIG-P{page_number:02d}"
 

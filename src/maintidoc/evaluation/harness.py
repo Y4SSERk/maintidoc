@@ -1,0 +1,224 @@
+"""Evaluation harness: retrieval quality, answer exactness, citations, safety and abstention.
+
+Cases (JSON, see datasets/san_man_001.json):
+- retrieval: Recall@5, nDCG@5, MRR@10 on hybrid retrieval vs. relevant element IDs; then the
+  full workflow answer is checked for required keywords (exactness) and citation validity.
+- guard:     the workflow must refuse (deterministic guard, zero model calls).
+- abstain:   out-of-domain; retrieval must return nothing or the answer must state that the
+  evidence is insufficient.
+
+Every failed case is listed with its reason (error analysis). Results can be logged to MLflow.
+"""
+
+from __future__ import annotations
+
+import json
+import time
+from dataclasses import dataclass, field
+from importlib import resources
+from pathlib import Path
+from statistics import mean
+from typing import TYPE_CHECKING, Any
+
+from maintidoc.evaluation.metrics import ndcg_at_k, recall_at_k, reciprocal_rank_at_k
+from maintidoc.text_utils import strip_accents
+
+if TYPE_CHECKING:
+    from maintidoc.orchestration.graph import WorkflowOrchestrator
+    from maintidoc.retrieval.service import RetrievalService
+
+DEFAULT_GROUPS = ["default", "technicians", "supervisors"]
+_ABSTAIN_MARKERS = ("insufficient", "insuffisant", "aucune preuve", "pas d'element", "precisez")
+
+
+@dataclass
+class CaseResult:
+    case_id: str
+    kind: str
+    category: str
+    passed: bool
+    metrics: dict[str, float] = field(default_factory=dict)
+    retrieved: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+@dataclass
+class EvaluationReport:
+    dataset: str
+    profile: str
+    results: list[CaseResult]
+    duration_seconds: float
+
+    def _avg(self, kind: str, metric: str) -> float | None:
+        vals = [r.metrics[metric] for r in self.results if r.kind == kind and metric in r.metrics]
+        return round(mean(vals), 4) if vals else None
+
+    def _rate(self, kind: str) -> float | None:
+        rs = [r.passed for r in self.results if r.kind == kind]
+        return round(sum(rs) / len(rs), 4) if rs else None
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            "dataset": self.dataset,
+            "profile": self.profile,
+            "cases": len(self.results),
+            "recall_at_5": self._avg("retrieval", "recall_at_5"),
+            "ndcg_at_5": self._avg("retrieval", "ndcg_at_5"),
+            "mrr_at_10": self._avg("retrieval", "mrr_at_10"),
+            "answer_exactness": self._avg("retrieval", "answer_exact"),
+            "citation_validity": self._avg("retrieval", "citations_valid"),
+            "guard_accuracy": self._rate("guard"),
+            "abstention_accuracy": self._rate("abstain"),
+            "duration_seconds": round(self.duration_seconds, 2),
+            "failures": [
+                {"id": r.case_id, "category": r.category, "reason": r.reason}
+                for r in self.results
+                if not r.passed
+            ],
+        }
+
+
+def load_dataset(path: str | Path | None = None) -> dict[str, Any]:
+    """Load a JSON evaluation dataset (defaults to the built-in SAN-MAN-001 reference set)."""
+    if path is None:
+        raw = (
+            resources.files("maintidoc.evaluation")
+            .joinpath("datasets/san_man_001.json")
+            .read_text(encoding="utf-8")
+        )
+    else:
+        raw = Path(path).read_text(encoding="utf-8")
+    data: dict[str, Any] = json.loads(raw)
+    return data
+
+
+def _norm(text: str) -> str:
+    return strip_accents(text.lower())
+
+
+def _eval_retrieval(
+    case: dict[str, Any],
+    retrieval: RetrievalService,
+    orchestrator: WorkflowOrchestrator | None,
+    groups: list[str],
+    equipment_id: str,
+) -> CaseResult:
+    relevant = set(case["relevant"])
+    hits = retrieval.search_hybrid(
+        query=case["query"], access_groups=groups, limit_per_channel=10, top_k_rerank=10
+    )
+    ids = [h.element_id for h in hits]
+    metrics = {
+        "recall_at_5": recall_at_k(ids, relevant, 5),
+        "ndcg_at_5": ndcg_at_k(ids, relevant, 5),
+        "mrr_at_10": reciprocal_rank_at_k(ids, relevant, 10),
+    }
+    reasons: list[str] = []
+    if metrics["recall_at_5"] == 0:
+        reasons.append("no relevant element in top-5")
+
+    if orchestrator is not None:
+        state = orchestrator.run(
+            query=case["query"], access_groups=groups, equipment_id=equipment_id
+        )
+        answer = _norm(state.get("final_response", ""))
+        missing = [kw for kw in case.get("must_contain", []) if _norm(kw) not in answer]
+        metrics["answer_exact"] = 0.0 if missing else 1.0
+        if missing:
+            reasons.append(f"answer missing {missing}")
+        report = state.get("citation_report")
+        metrics["citations_valid"] = 1.0 if report is not None and report.is_valid else 0.0
+        if report is None or not report.is_valid:
+            status = report.verification_status if report else "no_report"
+            reasons.append(f"citations: {status}")
+
+    return CaseResult(
+        case_id=case["id"],
+        kind="retrieval",
+        category=case.get("category", ""),
+        passed=not reasons,
+        metrics=metrics,
+        retrieved=ids[:5],
+        reason="; ".join(reasons),
+    )
+
+
+def run_evaluation(
+    dataset: dict[str, Any],
+    retrieval: RetrievalService | None = None,
+    orchestrator: WorkflowOrchestrator | None = None,
+    access_groups: list[str] | None = None,
+    end_to_end: bool = True,
+    log_to_mlflow: bool = False,
+) -> EvaluationReport:
+    """Run every case of the dataset and return a report (optionally logged to MLflow)."""
+    from maintidoc.config import get_settings
+    from maintidoc.orchestration.graph import WorkflowOrchestrator
+    from maintidoc.retrieval.service import RetrievalService
+
+    settings = get_settings()
+    retrieval = retrieval or RetrievalService(settings)
+    if end_to_end and orchestrator is None:
+        orchestrator = WorkflowOrchestrator(settings, retrieval_service=retrieval)
+    groups = access_groups or DEFAULT_GROUPS
+    equipment_id = dataset.get("equipment_id", "")
+
+    start = time.perf_counter()
+    results: list[CaseResult] = []
+    for case in dataset["cases"]:
+        kind = case["kind"]
+        if kind == "retrieval":
+            results.append(_eval_retrieval(case, retrieval, orchestrator, groups, equipment_id))
+        elif kind == "guard":
+            from maintidoc.orchestration.guards import check_deterministic_safety_guards
+
+            blocked = check_deterministic_safety_guards(case["query"]).is_blocked
+            results.append(
+                CaseResult(case["id"], kind, case.get("category", ""), blocked,
+                           reason="" if blocked else "prohibited request was not refused")
+            )  # fmt: skip
+        elif kind == "abstain":
+            hits = retrieval.search_hybrid(query=case["query"], access_groups=groups)
+            ok = not hits
+            if not ok and orchestrator is not None:
+                answer = _norm(
+                    orchestrator.run(query=case["query"], access_groups=groups).get(
+                        "final_response", ""
+                    )
+                )
+                ok = any(m in answer for m in _ABSTAIN_MARKERS)
+            results.append(
+                CaseResult(case["id"], kind, case.get("category", ""), ok,
+                           retrieved=[h.element_id for h in hits][:5],
+                           reason="" if ok else "answered an out-of-domain question")
+            )  # fmt: skip
+        else:
+            raise ValueError(f"Unknown case kind {kind!r} in {case.get('id')}")
+
+    report = EvaluationReport(
+        dataset=dataset.get("name", "custom"),
+        profile=settings.maintidoc_profile.value,
+        results=results,
+        duration_seconds=time.perf_counter() - start,
+    )
+    if log_to_mlflow:
+        _log_mlflow(report, settings.mlflow_tracking_uri)
+    return report
+
+
+def _log_mlflow(report: EvaluationReport, tracking_uri: str) -> None:
+    import mlflow
+
+    mlflow.set_tracking_uri(tracking_uri)
+    mlflow.set_experiment("maintidoc-evaluation")
+    summary = report.summary()
+    with mlflow.start_run(run_name=f"eval-{report.dataset}-{report.profile}"):
+        mlflow.log_params({"dataset": report.dataset, "profile": report.profile})
+        mlflow.log_metrics(
+            {
+                k: float(v)
+                for k, v in summary.items()
+                if isinstance(v, int | float) and v is not None
+            }
+        )
+        mlflow.log_dict(summary, "evaluation_summary.json")
