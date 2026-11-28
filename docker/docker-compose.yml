@@ -1,0 +1,129 @@
+name: maintidoc
+services:
+  # ---------------------------------------------------------------------------
+  # PostgreSQL 16 — Sole relational system of record
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: maintidoc-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-maintidoc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_pg}
+      POSTGRES_DB: ${POSTGRES_DB:-maintidoc}
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./init-scripts:/docker-entrypoint-initdb.d:ro
+    command: >
+      postgres
+        -c shared_buffers=128MB
+        -c work_mem=4MB
+        -c maintenance_work_mem=64MB
+        -c max_connections=50
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: [ "CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-maintidoc}" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Qdrant v1.20.2 — Vector search engine
+  # ---------------------------------------------------------------------------
+  qdrant:
+    image: qdrant/qdrant:v1.20.2
+    container_name: maintidoc-qdrant
+    restart: unless-stopped
+    ports:
+      - "${QDRANT_PORT:-6333}:6333"
+      - "6334:6334"
+    volumes:
+      - qdrantdata:/qdrant/storage
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+    healthcheck:
+      test: [ "CMD-SHELL", "bash -c ': > /dev/tcp/127.0.0.1/6333' || exit 1" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  # ---------------------------------------------------------------------------
+  # Silo (MinIO-compatible) — S3 object storage
+  # Community drop-in MinIO fork by Pigsty, replacing archived Docker Hub minio
+  # ---------------------------------------------------------------------------
+  minio:
+    image: docker.io/pgsty/silo:RELEASE.2026-11-12T00-00-00Z
+    container_name: maintidoc-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-maintidoc}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-changeme_minio}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - miniodata:/data
+    command: server /data --console-address ":9001"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    healthcheck:
+      test: [ "CMD", "silo", "healthcheck", "ready" ]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  # ---------------------------------------------------------------------------
+  # MLflow Tracking Server — backed by dedicated PostgreSQL DB + S3 Artifacts
+  # ---------------------------------------------------------------------------
+  mlflow:
+    image: ghcr.io/mlflow/mlflow:v3.18.0-full
+    container_name: maintidoc-mlflow
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      POSTGRES_USER: ${POSTGRES_USER:-maintidoc}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_pg}
+      POSTGRES_DB: ${POSTGRES_DB:-maintidoc}
+      MLFLOW_DB: mlflow_db
+      MINIO_ENDPOINT: "http://minio:9000"
+      AWS_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-maintidoc}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-changeme_minio}
+      MLFLOW_S3_ENDPOINT_URL: "http://minio:9000"
+      AWS_DEFAULT_REGION: "us-east-1"
+      MLFLOW_ARTIFACTS_BUCKET: mlflow-artifacts
+    volumes:
+      - ./init_mlflow.py:/opt/mlflow/init_mlflow.py:ro
+    ports:
+      - "5000:5000"
+    command: [ "python", "/opt/mlflow/init_mlflow.py" ]
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+    healthcheck:
+      test: [ "CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:5000/health')" ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  pgdata:
+  qdrantdata:
+  miniodata:
