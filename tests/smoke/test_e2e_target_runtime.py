@@ -148,7 +148,7 @@ def run_e2e_target_validation() -> None:
         print("\n" + "-" * 60)
         print("[Test D] Multimodal Query (Image + Text)")
         fig_key = "figures/SAN-MAN-001/1.1-target/FIG-01.png"
-        fig_data = bytes(minio.download_bytes(fig_key))
+        fig_data = minio.download_bytes(fig_key)
         print(f"  Loaded image from MinIO ({fig_key}, {len(fig_data)} bytes)")
         res_d = orchestrator.run(
             query="Identifier le composant et expliquer les connexions sur ce schéma",
