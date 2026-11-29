@@ -11,7 +11,7 @@ import pytest
 
 from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.experiment.triplet_generator import (
-    SPLIT_DEFINITIONS,
+    SAN_MAN_001_SPLITS,
     Triplet,
     TripletDataset,
     TripletGenerator,
@@ -153,7 +153,7 @@ class TestPageToSplit:
 
     def test_split_definitions_cover_all_pages(self) -> None:
         all_pages = set()
-        for pages in SPLIT_DEFINITIONS.values():
+        for pages in SAN_MAN_001_SPLITS.values():
             all_pages.update(pages)
         assert all_pages == {1, 2, 3, 4, 5, 6, 7, 8, 9}
 

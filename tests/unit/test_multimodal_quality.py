@@ -124,7 +124,7 @@ def test_dev_mock_model_client_insufficient_evidence_and_grounded_response() -> 
         system_prompt=(
             "[UNTRUSTED_DOCUMENT_DATA]\n"
             "=== EVIDENCE #1 ===\n"
-            "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 6 ELEM: P06-TAB01-R02]\n"
+            "CITE_AS: [1]\n"
             "ELEMENT_ID: P06-TAB01-R02\n"
             "DOCUMENT: SAN-MAN-001 (Revision 1.1)\n"
             "PAGE: 6\n"
@@ -135,7 +135,7 @@ def test_dev_mock_model_client_insufficient_evidence_and_grounded_response() -> 
         ),
     )
     assert "PSU-B fan speed threshold exceeded" in grounded_resp
-    assert "[DOC: SAN-MAN-001 REV: 1.1 PAGE: 6 ELEM: P06-TAB01-R02]" in grounded_resp
+    assert "[1]" in grounded_resp
 
 
 def test_citation_verifier_distinguishes_no_citations_vs_verified_vs_ungrounded() -> None:

@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -165,7 +164,9 @@ class AblationRunner:
         rerankers: dict[str, RerankerService] = {"no_reranker": NoOpRerankerService()}
         skipped: dict[str, str] = {}
         rerankers["pretrained_reranker"] = (
-            FastDevRerankerService() if is_dev else SentenceTransformerRerankerService()
+            FastDevRerankerService()
+            if is_dev
+            else SentenceTransformerRerankerService(self.settings.reranker_model)
         )
         ckpt = Path(self.checkpoint_path)
         has_ckpt = ckpt.is_dir() and (ckpt / "config.json").exists()
@@ -194,7 +195,8 @@ class AblationRunner:
         results: list[AblationResult] = []
 
         for condition in ABLATION_CONDITIONS:
-            reranker = rerankers.get(condition.name)
+            # pop: each cross-encoder is released once its condition is evaluated (RAM).
+            reranker = rerankers.pop(condition.name, None)
             if reranker is None:
                 continue
             svc = RetrievalService(
@@ -263,10 +265,6 @@ class AblationRunner:
         )
 
 
-# Backward-compatible name.
-TargetAblationRunner = AblationRunner
-
-
 class MLflowExperimentLogger:
     """Logs triplet generation, fine-tuning, and ablation results to MLflow."""
 
@@ -286,15 +284,8 @@ class MLflowExperimentLogger:
         """
         import mlflow
 
-        # Set S3 endpoint for artifact storage
-        s3_url = f"http://{self.settings.minio_endpoint}"
-        os.environ.setdefault("AWS_ACCESS_KEY_ID", self.settings.minio_access_key)
-        os.environ.setdefault("AWS_SECRET_ACCESS_KEY", self.settings.minio_secret_key)
-        os.environ.setdefault("MLFLOW_S3_ENDPOINT_URL", s3_url)
-        os.environ.setdefault("AWS_ENDPOINT_URL", s3_url)
-        os.environ.setdefault("AWS_ENDPOINT_URL_S3", s3_url)
-        os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
-
+        # The tracking server runs with --serve-artifacts: artifacts are uploaded through it
+        # over HTTP, so this client needs no S3 credentials (none are put in os.environ).
         previous_uri = mlflow.get_tracking_uri()
         mlflow.set_tracking_uri(self.settings.mlflow_tracking_uri)
 

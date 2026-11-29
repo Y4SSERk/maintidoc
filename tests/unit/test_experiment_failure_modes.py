@@ -1,4 +1,4 @@
-"""Tests for M4 failure modes, edge cases, strict checkpoint checks, and regression behavior."""
+"""Reranker experiment failure modes: checkpoint handling, empty datasets, seeds, MLflow errors."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from maintidoc.experiment.ablation import AblationRunner, TargetAblationRunner
+from maintidoc.experiment.ablation import AblationRunner
 from maintidoc.experiment.fine_tuning import TargetFineTuner
 from maintidoc.experiment.triplet_generator import TripletDataset, TripletGenerator
 from maintidoc.retrieval.reranker import (
@@ -120,7 +120,7 @@ class TestEmptyEvaluationDataset:
 
     def test_target_ablation_empty_dataset(self) -> None:
         empty_ds = TripletDataset(train=[], val=[], test=[])
-        report = TargetAblationRunner().run(empty_ds)
+        report = AblationRunner().run(empty_ds)
         assert "error" in report.metadata
         assert len(report.results) == 0
 

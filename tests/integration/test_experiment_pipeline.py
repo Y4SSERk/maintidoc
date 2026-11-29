@@ -1,8 +1,7 @@
-"""Integration tests for M4 - triplet generation from real corpus and MLflow logging."""
+"""Reranker experiment pipeline on the real corpus: triplets, ablation, MLflow logging."""
 
 from __future__ import annotations
 
-import os
 import uuid
 from typing import Any
 
@@ -86,8 +85,8 @@ class TestM4TripletFromCorpus:
                 assert pos_split == split_name
                 assert neg_split == split_name
 
-    def test_full_m4_pipeline_dev_profile(self, settings, pg_engine, tmp_path):
-        """Execute the complete M4 pipeline: triplets -> fine-tuning -> ablation."""
+    def test_full_experiment_pipeline_dev_profile(self, settings, pg_engine, tmp_path):
+        """Run the experiment pipeline: triplets -> real-pipeline ablation."""
         elements = _fetch_san_elements(pg_engine)
 
         # Generate triplets
@@ -107,7 +106,7 @@ class TestM4TripletFromCorpus:
 
     @pytest.mark.mlflow
     def test_mlflow_experiment_logging(self, settings, pg_engine, tmp_path):
-        """Log a complete M4 experiment to MLflow and verify the run exists."""
+        """Log a complete experiment to MLflow and verify the run exists."""
         import mlflow
 
         elements = _fetch_san_elements(pg_engine)
@@ -121,14 +120,6 @@ class TestM4TripletFromCorpus:
         # Log to MLflow
         logger = MLflowExperimentLogger(settings=settings)
         exp_name = f"_test_m4_{uuid.uuid4().hex[:8]}"
-
-        minio_url = f"http://{settings.minio_endpoint}"
-        os.environ["AWS_ACCESS_KEY_ID"] = settings.minio_access_key
-        os.environ["AWS_SECRET_ACCESS_KEY"] = settings.minio_secret_key
-        os.environ["MLFLOW_S3_ENDPOINT_URL"] = minio_url
-        os.environ["AWS_ENDPOINT_URL"] = minio_url
-        os.environ["AWS_ENDPOINT_URL_S3"] = minio_url
-        os.environ["AWS_DEFAULT_REGION"] = "us-east-1"
 
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
 

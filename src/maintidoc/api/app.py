@@ -9,6 +9,8 @@ choose them.
 
 from __future__ import annotations
 
+import asyncio
+import hmac
 import logging
 import time
 import uuid
@@ -16,12 +18,13 @@ from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from starlette.concurrency import run_in_threadpool
 
+from maintidoc import __version__
 from maintidoc.application import Services, ask, build_services
 from maintidoc.config import get_settings
 from maintidoc.observability import METRICS, configure_logging
@@ -34,6 +37,7 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger("maintidoc.api")
 
+_RETRY_AFTER = {"Retry-After": "10"}
 MAX_IMAGES = 3
 MAX_IMAGE_BYTES = 8 * 1024 * 1024
 ALLOWED_IMAGE_TYPES = {"image/png", "image/jpeg", "image/webp"}
@@ -45,10 +49,13 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     configure_logging(settings.log_level, settings.log_json)
     if not hasattr(app.state, "services"):
         app.state.services = build_services(settings)
+    # Admission control: queries beyond this many in flight are shed with 503 instead of
+    # queueing in the worker pool (which would also starve /health).
+    app.state.query_slots = asyncio.Semaphore(app.state.services.settings.max_concurrent_queries)
     yield
 
 
-app = FastAPI(title="MaintiDoc API", version="0.2.0", lifespan=lifespan)
+app = FastAPI(title="MaintiDoc API", version=__version__, lifespan=lifespan)
 _bearer = HTTPBearer(auto_error=False)
 
 
@@ -159,9 +166,48 @@ class TicketCreate(TicketProposal):
 # ------------------------------------------------------------------------------ endpoints
 
 
+def _index_profile_mismatches(svc: Services) -> list[str]:
+    """Active revisions whose embedding profile differs from this server's profile."""
+    expected = svc.settings.maintidoc_profile.value
+    return [
+        f"{info['document_id']} rev {info['revision']} ({info['embedding_profile']})"
+        for info in svc.postgres.get_active_revisions().values()
+        if (info.get("embedding_profile") or "dev") != expected
+    ]
+
+
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _is_trusted_observer(
+    request: Request, creds: HTTPAuthorizationCredentials | None, svc: Services
+) -> bool:
+    """Local callers and logged-in users may see diagnostic details; anonymous callers may not."""
+    if request.client and request.client.host in _LOOPBACK:
+        return True
+    if creds is None:
+        return False
+    try:
+        svc.auth.authenticate(creds.credentials)
+    except AuthError:
+        return False
+    return True
+
+
 @app.get("/health")
-def health(svc: SvcDep) -> dict[str, Any]:
+def health(
+    request: Request,
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    svc: SvcDep,
+) -> JSONResponse:
+    """Dependency + index consistency check: HTTP 200 when ok, 503 when degraded.
+
+    The status code matters: Docker healthchecks and load balancers only read it, so a
+    misconfigured instance must not look healthy. Details (document IDs, revision labels) are
+    shown only to local callers and authenticated users.
+    """
     checks: dict[str, bool] = {}
+    details: dict[str, Any] = {}
     for name, probe in (
         ("postgres", lambda: svc.postgres.engine.connect().close()),
         ("qdrant", svc.qdrant.client.get_collections),
@@ -172,18 +218,42 @@ def health(svc: SvcDep) -> dict[str, Any]:
             checks[name] = True
         except Exception:
             checks[name] = False
-    return {"status": "ok" if all(checks.values()) else "degraded", "checks": checks}
+    if checks["postgres"]:
+        mismatched = _index_profile_mismatches(svc)
+        checks["index_profile"] = not mismatched
+        if mismatched:
+            details["index_profile"] = {
+                "server_profile": svc.settings.maintidoc_profile.value,
+                "mismatched_revisions": mismatched,
+            }
+    healthy = all(checks.values())
+    body: dict[str, Any] = {"status": "ok" if healthy else "degraded", "checks": checks}
+    if details and _is_trusted_observer(request, creds, svc):
+        body["details"] = details
+    return JSONResponse(body, status_code=200 if healthy else 503)
 
 
 @app.get("/metrics", response_class=PlainTextResponse)
-def metrics() -> str:
+def metrics(
+    request: Request,
+    creds: Annotated[HTTPAuthorizationCredentials | None, Depends(_bearer)],
+    svc: SvcDep,
+) -> str:
+    """Prometheus metrics: bearer METRICS_TOKEN when configured, else loopback clients only."""
+    token = svc.settings.metrics_token
+    if token:
+        if creds is None or not hmac.compare_digest(creds.credentials, token):
+            raise HTTPException(401, "Invalid metrics token")
+    elif not request.client or request.client.host not in _LOOPBACK:
+        raise HTTPException(403, "Metrics are only served locally unless METRICS_TOKEN is set")
     return METRICS.render()
 
 
 @app.post("/auth/login", response_model=LoginResponse)
-def login(body: LoginRequest, svc: SvcDep) -> LoginResponse:
+def login(body: LoginRequest, request: Request, svc: SvcDep) -> LoginResponse:
     try:
-        token, p = svc.auth.login(body.username, body.password)
+        client_ip = request.client.host if request.client else None
+        token, p = svc.auth.login(body.username, body.password, client_ip)
     except AuthError as exc:
         raise HTTPException(401, "Invalid credentials") from exc
     return LoginResponse(
@@ -227,6 +297,7 @@ def documents(user: UserDep, svc: SvcDep) -> list[dict[str, Any]]:
 
 @app.post("/query", response_model=QueryResponse)
 async def query(
+    request: Request,
     user: UserDep,
     svc: SvcDep,
     question: Annotated[str, Form(max_length=2000)] = "",
@@ -247,12 +318,20 @@ async def query(
         raise HTTPException(413, f"At most {MAX_IMAGES} images")
     if not question.strip() and not image_bytes:
         raise HTTPException(422, "Provide a question or at least one image")
+    slots: asyncio.Semaphore = request.app.state.query_slots
+    if slots.locked():
+        raise HTTPException(503, "Assistant busy, retry shortly", headers=_RETRY_AFTER)
     try:
-        state = await run_in_threadpool(
-            ask, svc, user, question, equipment_id, image_bytes, document_ids or None
-        )
+        async with slots:
+            state = await run_in_threadpool(
+                ask, svc, user, question, equipment_id, image_bytes, document_ids or None
+            )
     except AuthError as exc:
         raise HTTPException(403, str(exc)) from exc
+    if state.get("overloaded"):
+        raise HTTPException(503, "Assistant busy, retry shortly", headers=_RETRY_AFTER)
+    if state.get("misconfigured"):
+        raise HTTPException(503, f"Service misconfigured: {state.get('error_detail', '')}")
     report = state.get("citation_report")
     tracker = state.get("budget_tracker")
     intent = state.get("intent")

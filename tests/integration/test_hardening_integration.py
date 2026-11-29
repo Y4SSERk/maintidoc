@@ -69,8 +69,8 @@ def test_failed_ingestion_leaves_no_orphan_vectors_or_rows(settings) -> None:
         ).one()
     assert status == "failed"
     assert pg.count_elements_by_revision(rev_id) == 0
-    assert qdrant.count_revision_points(QdrantStorageAdapter.TEXT_COLLECTION, rev_id) == 0
-    assert qdrant.count_revision_points(QdrantStorageAdapter.VISUAL_COLLECTION, rev_id) == 0
+    assert qdrant.count_revision_points(qdrant.TEXT_COLLECTION, rev_id) == 0
+    assert qdrant.count_revision_points(qdrant.VISUAL_COLLECTION, rev_id) == 0
 
 
 def _unique_ticket() -> tuple[str, str]:
@@ -173,7 +173,7 @@ def test_purge_removes_old_superseded_revision_data_only(settings) -> None:
         rev_a, rev_b, rev_c = ids
         assert rev_a and rev_b and rev_c
         assert pg.count_elements_by_revision(rev_a) == 0
-        assert qdrant.count_revision_points(QdrantStorageAdapter.TEXT_COLLECTION, rev_a) == 0
+        assert qdrant.count_revision_points(qdrant.TEXT_COLLECTION, rev_a) == 0
         assert pg.count_elements_by_revision(rev_b) > 100
         assert pg.count_elements_by_revision(rev_c) > 100
         assert purge(settings, document_ids=[doc], include_tables=False)["revisions"] == 0
@@ -220,9 +220,12 @@ def test_failed_logins_are_audited_and_lock_the_account(settings) -> None:
                 {"u": username},
             ).scalar_one()
         assert failures == settings.login_max_failures
-        # Even the correct password is refused while locked out.
+        # Even the correct password is refused while locked out... from that client IP.
         with pytest.raises(AuthError, match="Too many failed attempts"):
             auth.login(username, "the-right-password")
+        # The real user on another machine is not locked out by someone else's failures.
+        token, _ = auth.login(username, "the-right-password", client_ip="10.0.0.42")
+        assert token
     finally:
         with auth.engine.begin() as conn:
             conn.execute(text("DELETE FROM audit_log WHERE resource_id = :u"), {"u": username})

@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import MatchType, RetrievedElement
-from maintidoc.inference import MODEL_LOCK
+from maintidoc.inference import model_slot
 from maintidoc.storage.postgres import extract_technical_identifiers
 from maintidoc.text_utils import STOPWORDS
 
@@ -152,7 +152,7 @@ class SentenceTransformerRerankerService:
     @property
     def model(self) -> CrossEncoder:
         """Lazy load the CrossEncoder model."""
-        with MODEL_LOCK:
+        with model_slot():
             if self._model is None:
                 from sentence_transformers import CrossEncoder
 
@@ -169,9 +169,11 @@ class SentenceTransformerRerankerService:
         if not candidates:
             return []
 
-        pairs = [(query, cand.content_text) for cand in candidates]
+        # (query, passage) pairs; typed loosely because sentence-transformers 5 annotates
+        # predict() with a broad invariant union that a list of str tuples cannot match.
+        pairs: list[Any] = [(query, cand.content_text) for cand in candidates]
         model = self.model
-        with MODEL_LOCK:
+        with model_slot():
             raw_scores: Any = model.predict(pairs)
 
         scored: list[tuple[float, RetrievedElement]] = []
@@ -280,6 +282,12 @@ def get_reranker_service(
         return FineTunedRerankerService(
             checkpoint_path=checkpoint_path, fallback_model=cfg.reranker_model
         )
+    # A checkpoint promoted by `maintidoc finetune-reranker` (it beat the pretrained model on
+    # the held-out ablation) replaces the pretrained reranker.
+    finetuned = Path(cfg.finetuned_reranker_path)
+    if (finetuned / "config.json").is_file():
+        logger.info("Using fine-tuned reranker from %s", finetuned)
+        return _shared_reranker(str(finetuned))
     return _shared_reranker(cfg.reranker_model)
 
 

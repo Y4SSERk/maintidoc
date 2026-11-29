@@ -83,3 +83,25 @@ def test_figure_classification_on_manual() -> None:
         assert tf.structured_data["is_technical_diagram"] is True
         assert tf.structured_data["image_kind"] == "technical_diagram"
         assert len(tf.caption or "") > 10
+
+
+@pytest.mark.unit
+def test_table_rows_carry_their_heading() -> None:
+    """A row read alone keeps its context: it is prefixed with its sub-heading."""
+    from pathlib import Path
+
+    pdf_path = Path("docs/source/Manuel_Maintenance_SAN_Projet_Integrateur.pdf")
+    if not pdf_path.exists():
+        pytest.skip("Reference manual not found")
+
+    rows = {
+        c.element_id: c
+        for c in PDFExtractor().extract(pdf_path)
+        if c.element_type == ElementType.TABLE_ROW
+    }
+    ticket_field = rows["P07-TAB02-R02"]
+    assert ticket_field.structured_data["table_title"] == "Exemple de ticket a preparer"
+    assert ticket_field.content_text.startswith("Exemple de ticket a preparer — Champ: Titre")
+    # Section titles are too broad to prefix rows with: the alarm table keeps its plain rows.
+    assert rows["P05-TAB01-R01"].structured_data["table_title"] == ""
+    assert rows["P05-TAB01-R01"].content_text.startswith("Code: AL-01")

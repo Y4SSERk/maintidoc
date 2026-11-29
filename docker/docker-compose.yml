@@ -1,4 +1,7 @@
 name: maintidoc
+# Security: infrastructure ports are published on 127.0.0.1 only (reachable from this machine,
+# not from the LAN). Containers still reach each other by service name on the compose network.
+# Set API_BIND_ADDRESS=0.0.0.0 only behind TLS (reverse proxy) to expose the API to the LAN.
 services:
   # ---------------------------------------------------------------------------
   # PostgreSQL 16 — Sole relational system of record
@@ -12,7 +15,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_pg}
       POSTGRES_DB: ${POSTGRES_DB:-maintidoc}
     ports:
-      - "${POSTGRES_PORT:-5432}:5432"
+      - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./init-scripts:/docker-entrypoint-initdb.d:ro
@@ -39,9 +42,12 @@ services:
     image: qdrant/qdrant:v1.20.2
     container_name: maintidoc-qdrant
     restart: unless-stopped
+    environment:
+      # Every Qdrant request must carry this key (REST and gRPC).
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-changeme_qdrant}
     ports:
-      - "${QDRANT_PORT:-6333}:6333"
-      - "6334:6334"
+      - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
+      - "127.0.0.1:6334:6334"
     volumes:
       - qdrantdata:/qdrant/storage
     deploy:
@@ -66,8 +72,8 @@ services:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-maintidoc}
       MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-changeme_minio}
     ports:
-      - "9000:9000"
-      - "9001:9001"
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
     volumes:
       - miniodata:/data
     command: server /data --console-address ":9001"
@@ -110,7 +116,7 @@ services:
     volumes:
       - ./init_mlflow.py:/opt/mlflow/init_mlflow.py:ro
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     command: [ "python", "/opt/mlflow/init_mlflow.py" ]
     deploy:
       resources:
@@ -131,6 +137,9 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
+      args:
+        EXTRAS: ${API_EXTRAS:-}
+    image: maintidoc-api:latest
     container_name: maintidoc-api
     restart: unless-stopped
     depends_on:
@@ -142,17 +151,54 @@ services:
         condition: service_healthy
     env_file: ../.env
     environment:
+      # Inside the compose network, services listen on their container ports; the host
+      # ports from .env (e.g. POSTGRES_PORT=5433) must not leak in here.
       POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
       QDRANT_HOST: qdrant
+      QDRANT_PORT: "6333"
       MINIO_ENDPOINT: minio:9000
+      # The default image has no ML extras: run DEV unless built with
+      # --build-arg EXTRAS="--extra ml" and started with API_PROFILE=target.
+      MAINTIDOC_PROFILE: ${API_PROFILE:-dev}
+      # Address(es) of your TLS reverse proxy, trusted for X-Forwarded-For.
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
       MLFLOW_TRACKING_URI: http://mlflow:5000
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL_DOCKER:-http://host.docker.internal:11434}
     ports:
-      - "8000:8000"
+      - "${API_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     deploy:
       resources:
         limits:
           memory: 1G
+
+  # ---------------------------------------------------------------------------
+  # Retention purge (opt-in with the API): expired sessions, unused approvals, old audit
+  # rows, and data of failed / old superseded revisions. Runs once a day.
+  # ---------------------------------------------------------------------------
+  purge:
+    profiles: ["app"]
+    image: maintidoc-api:latest
+    container_name: maintidoc-purge
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_started
+    env_file: ../.env
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: "5432"
+      QDRANT_HOST: qdrant
+      QDRANT_PORT: "6333"
+      MINIO_ENDPOINT: minio:9000
+      MAINTIDOC_PROFILE: ${API_PROFILE:-dev}
+    command: ["sh", "-c", "while true; do maintidoc purge; sleep ${PURGE_INTERVAL_SECONDS:-86400}; done"]
+    healthcheck:
+      disable: true
+    deploy:
+      resources:
+        limits:
+          memory: 256M
 
 volumes:
   pgdata:

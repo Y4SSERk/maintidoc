@@ -7,6 +7,7 @@ PostgreSQL resolved as active, and results are revalidated against PostgreSQL af
 from __future__ import annotations
 
 import logging
+import warnings
 from uuid import UUID
 
 from qdrant_client import QdrantClient
@@ -44,7 +45,19 @@ class QdrantStorageAdapter:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
-        self.client = QdrantClient(host=self.settings.qdrant_host, port=self.settings.qdrant_port)
+        prefix = self.settings.qdrant_collection_prefix
+        self.TEXT_COLLECTION = f"{prefix}{QdrantStorageAdapter.TEXT_COLLECTION}"
+        self.VISUAL_COLLECTION = f"{prefix}{QdrantStorageAdapter.VISUAL_COLLECTION}"
+        # Plain HTTP is acceptable only because Qdrant is bound to localhost / the compose
+        # network; put TLS in front before exposing it beyond this host.
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message=".*insecure connection.*")
+            self.client = QdrantClient(
+                host=self.settings.qdrant_host,
+                port=self.settings.qdrant_port,
+                api_key=self.settings.qdrant_api_key or None,
+                https=False,
+            )
 
     def ensure_collections(self) -> None:
         """Ensure text_chunks and visual_elements collections and payload indexes exist."""

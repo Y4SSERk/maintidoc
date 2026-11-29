@@ -57,7 +57,7 @@ _INSUFFICIENT = (
     "(e.g., `AL-01`, `B03`, `PROC-SAN-01`) or consult the physical maintenance manual."
 )
 _EVIDENCE_BLOCK = re.compile(
-    r"CITATION:\s*(\[DOC:[^\]]+\])(?:.*?TYPE:\s*([^\n]+))?.*?CONTENT:\s*(.*?)"
+    r"CITE_AS:\s*(\[\d+\])(?:.*?TYPE:\s*([^\n]+))?.*?CONTENT:\s*(.*?)"
     r"(?=\n=== EVIDENCE|\n\[/UNTRUSTED_DOCUMENT_DATA\]|\Z)",
     re.DOTALL,
 )
@@ -67,7 +67,7 @@ class DevMockModelClient:
     """Deterministic offline stand-in for the LLM (dev profile and tests).
 
     Quotes the evidence blocks most related to the question (codes first, then shared terms)
-    with their exact citations, and abstains when no block relates to the question.
+    citing them by evidence number (as the real model is asked to), and abstains when no block relates to the question.
     """
 
     def generate(

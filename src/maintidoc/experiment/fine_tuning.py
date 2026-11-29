@@ -1,7 +1,8 @@
-"""Cross-encoder fine-tuning pipeline on domain-specific triplets.
+"""Cross-encoder fine-tuning pipeline on domain-specific triplets (TARGET profile only).
 
-Supports both dev-profile (CPU-only simulated training) and target-profile
-(actual SentenceTransformers CrossEncoder training).
+Real SentenceTransformers CrossEncoder training; nothing is simulated. On CPU-only hosts,
+`trainable_layers` freezes all but the top encoder layers (plus the classification head),
+which keeps memory and time within reach of a laptop while still adapting the ranking.
 """
 
 from __future__ import annotations
@@ -71,10 +72,15 @@ class TargetFineTuner:
         output_dir: str = "models/reranker-finetuned",
         seed: int = 42,
         device: str | None = None,
+        trainable_layers: int | None = None,
+        max_length: int = 256,
     ) -> None:
         self.model_name = model_name
         self.output_dir = output_dir
         self.seed = seed
+        # None trains every layer; N trains only the top N encoder layers + the head.
+        self.trainable_layers = trainable_layers
+        self.max_length = max_length
         # Auto-detect device: use CUDA if available, else CPU
         self.device = device or _detect_device()
 
@@ -155,7 +161,11 @@ class TargetFineTuner:
             logger.info("Epoch %d — val_score=%.4f (best=%.4f)", epoch, score, best_val_score)
 
         # --- Initialise model ---
-        model = CrossEncoder(self.model_name, num_labels=1, device=self.device)
+        model = CrossEncoder(
+            self.model_name, num_labels=1, device=self.device, max_length=self.max_length
+        )
+        trainable, total = _freeze_lower_layers(model.model, self.trainable_layers)
+        logger.info("Trainable parameters: %d / %d", trainable, total)
 
         output_path = Path(self.output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
@@ -191,6 +201,10 @@ class TargetFineTuner:
             "epochs": epochs,
             "learning_rate": learning_rate,
             "batch_size": batch_size,
+            "max_length": self.max_length,
+            "trainable_layers": self.trainable_layers,
+            "trainable_parameters": trainable,
+            "total_parameters": total,
             "num_train_pairs": len(train_samples),
             "num_val_triplets": len(dataset.val),
             "best_val_score": round(best_val_score, 4),
@@ -218,6 +232,22 @@ class TargetFineTuner:
         )
 
 
+def _freeze_lower_layers(hf_model: Any, trainable_layers: int | None) -> tuple[int, int]:
+    """Freeze the encoder except its top `trainable_layers` layers; returns (trainable, total)."""
+    if trainable_layers is not None:
+        base = getattr(hf_model, hf_model.base_model_prefix)
+        layers = base.encoder.layer
+        if not 0 < trainable_layers <= len(layers):
+            raise ValueError(f"trainable_layers must be in 1..{len(layers)}")
+        for param in base.parameters():
+            param.requires_grad = False
+        for layer in layers[-trainable_layers:]:
+            for param in layer.parameters():
+                param.requires_grad = True
+    params = list(hf_model.parameters())
+    return sum(p.numel() for p in params if p.requires_grad), sum(p.numel() for p in params)
+
+
 def _detect_device() -> str:
     """Return 'cuda' if a CUDA GPU is available, else 'cpu'."""
     try:
@@ -233,6 +263,7 @@ def get_fine_tuner(
     output_dir: str = "models/reranker-finetuned",
     seed: int = 42,
     device: str | None = None,
+    trainable_layers: int | None = None,
 ) -> TargetFineTuner:
     """Return the real cross-encoder fine-tuner.
 
@@ -245,4 +276,10 @@ def get_fine_tuner(
             "Reranker fine-tuning requires the TARGET profile (real model weights). "
             "Set MAINTIDOC_PROFILE=target."
         )
-    return TargetFineTuner(output_dir=output_dir, seed=seed, device=device)
+    return TargetFineTuner(
+        model_name=cfg.reranker_model,
+        output_dir=output_dir,
+        seed=seed,
+        device=device,
+        trainable_layers=trainable_layers,
+    )

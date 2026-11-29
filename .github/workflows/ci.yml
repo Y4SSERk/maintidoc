@@ -10,6 +10,7 @@ env:
   POSTGRES_PASSWORD: ci_pg_password
   MINIO_ACCESS_KEY: maintidoc
   MINIO_SECRET_KEY: ci_minio_password
+  QDRANT_API_KEY: ci_qdrant_key
 
 jobs:
   quality:
@@ -23,6 +24,8 @@ jobs:
           enable-cache: true
       - name: Install (core + dev + experiment + ui, no heavy ML)
         run: uv sync --frozen --extra dev --extra experiment --extra ui
+      - name: Tesseract OCR (exercises the real OCR test)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-fra
       - name: Lint
         run: uv run ruff check . && uv run ruff format --check src tests
       - name: Type-check
@@ -46,6 +49,8 @@ jobs:
           --health-cmd "pg_isready -U maintidoc" --health-interval 5s --health-retries 10
       qdrant:
         image: qdrant/qdrant:v1.20.2
+        env:
+          QDRANT__SERVICE__API_KEY: ci_qdrant_key
         ports: ["6333:6333"]
     steps:
       - uses: actions/checkout@v4
@@ -61,7 +66,5 @@ jobs:
           enable-cache: true
       - name: Install
         run: uv sync --frozen --extra dev --extra experiment
-      - name: Migrations
-        run: uv run alembic upgrade head
-      - name: Integration tests (MLflow server not provisioned in CI)
+      - name: Integration tests (own throwaway DB; MLflow server not provisioned in CI)
         run: uv run pytest tests/integration -q -m "not mlflow"

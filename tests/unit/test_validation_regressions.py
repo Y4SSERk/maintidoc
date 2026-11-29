@@ -142,7 +142,7 @@ def test_dev_mock_model_client_abstains_when_evidence_is_unrelated() -> None:
         system_prompt=(
             "[UNTRUSTED_DOCUMENT_DATA]\n"
             "=== EVIDENCE #1 ===\n"
-            "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 6 ELEM: P06-PARA-02]\n"
+            "CITE_AS: [1]\n"
             "TYPE: text_para\n"
             "CONTENT:\n"
             "Procedure standard non intrusive PROC-SAN-01.\n"
@@ -150,7 +150,7 @@ def test_dev_mock_model_client_abstains_when_evidence_is_unrelated() -> None:
         ),
     )
     assert "Insufficient evidence" in resp
-    assert "[DOC: SAN-MAN-001" not in resp
+    assert "[1]" not in resp
     assert "Standard non intrusive" not in resp
 
 

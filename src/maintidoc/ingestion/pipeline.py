@@ -60,7 +60,7 @@ class DocumentIngestionPipeline:
         self.postgres = postgres or PostgresStorageAdapter(self.settings)
         self.minio = minio or MinIOStorageAdapter(self.settings)
         self.qdrant = qdrant or QdrantStorageAdapter(self.settings)
-        self.extractor = extractor or PDFExtractor()
+        self.extractor = extractor or PDFExtractor(ocr_languages=self.settings.ocr_languages)
         self.chunker = chunker or DocumentChunker()
         self.embedder = embedder or get_embedding_service(settings=self.settings)
 
@@ -156,8 +156,8 @@ class DocumentIngestionPipeline:
                 visual_chunks, visual_embeddings, rev_id, document_id, equipment_family, groups
             )
 
-            self.qdrant.upsert_points(QdrantStorageAdapter.TEXT_COLLECTION, text_points)
-            self.qdrant.upsert_points(QdrantStorageAdapter.VISUAL_COLLECTION, visual_points)
+            self.qdrant.upsert_points(self.qdrant.TEXT_COLLECTION, text_points)
+            self.qdrant.upsert_points(self.qdrant.VISUAL_COLLECTION, visual_points)
             self.postgres.insert_elements(text_rows + visual_rows)
 
             validation = self._validate_ingestion(rev_id, chunks, minio_pdf_key)
@@ -270,10 +270,8 @@ class DocumentIngestionPipeline:
         if pg_count != expected:
             errors.append(f"PostgreSQL element count mismatch: {pg_count} != {expected}")
 
-        text_count = self.qdrant.count_revision_points(QdrantStorageAdapter.TEXT_COLLECTION, rev_id)
-        visual_count = self.qdrant.count_revision_points(
-            QdrantStorageAdapter.VISUAL_COLLECTION, rev_id
-        )
+        text_count = self.qdrant.count_revision_points(self.qdrant.TEXT_COLLECTION, rev_id)
+        visual_count = self.qdrant.count_revision_points(self.qdrant.VISUAL_COLLECTION, rev_id)
         total_vectors = text_count + visual_count
         if total_vectors != expected:
             errors.append(
@@ -285,6 +283,22 @@ class DocumentIngestionPipeline:
         if not pdf_ok:
             errors.append(f"MinIO source PDF missing: {minio_pdf_key}")
 
+        # Unavailable conditions are reported, never hidden (scanned pages without OCR text).
+        warnings: list[str] = []
+        for status, reason in (
+            ("unavailable", "Tesseract OCR is not installed"),
+            ("no_text", "OCR found no readable text"),
+        ):
+            pages = sorted(
+                {
+                    c.page_number
+                    for c in expected_chunks
+                    if c.structured_data.get("ocr_status") == status
+                }
+            )
+            if pages:
+                warnings.append(f"Scanned page(s) {pages} not indexed as text: {reason}")
+
         return ValidationReport(
             is_valid=not errors,
             total_elements=expected,
@@ -294,4 +308,5 @@ class DocumentIngestionPipeline:
             minio_assets_verified=int(pdf_ok),
             embedding_profile=self._profile,
             errors=errors,
+            warnings=warnings,
         )

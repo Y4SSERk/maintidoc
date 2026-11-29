@@ -10,7 +10,7 @@ from typing import Any, Protocol
 import numpy as np
 
 from maintidoc.config import Profile, Settings, get_settings
-from maintidoc.inference import MODEL_LOCK
+from maintidoc.inference import model_slot
 
 
 class EmbeddingService(Protocol):
@@ -177,7 +177,7 @@ class SentenceTransformerEmbeddingService:
         self._visual_model: Any = None
 
     def _get_text_model(self) -> Any:
-        with MODEL_LOCK:
+        with model_slot():
             if self._text_model is None:
                 from sentence_transformers import SentenceTransformer
 
@@ -185,7 +185,7 @@ class SentenceTransformerEmbeddingService:
             return self._text_model
 
     def _get_visual_model(self) -> Any:
-        with MODEL_LOCK:
+        with model_slot():
             if self._visual_model is None:
                 from sentence_transformers import SentenceTransformer
 
@@ -196,7 +196,7 @@ class SentenceTransformerEmbeddingService:
 
     @staticmethod
     def _encode(model: Any, inputs: list[Any]) -> list[list[float]]:
-        with MODEL_LOCK:
+        with model_slot():
             embeddings = model.encode(inputs, normalize_embeddings=True)
         return [emb.tolist() for emb in embeddings]
 

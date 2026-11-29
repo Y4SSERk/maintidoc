@@ -35,24 +35,30 @@ class Settings(BaseSettings):
     maintidoc_profile: Profile = Profile.DEV
 
     # --- PostgreSQL ---
-    postgres_host: str = "localhost"
+    # 127.0.0.1, not "localhost": services listen on IPv4 loopback only, and resolving
+    # "localhost" to IPv6 ::1 first costs ~2 s per new connection on Windows.
+    postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432
     postgres_user: str = "maintidoc"
     postgres_password: str = Field(default="changeme_pg", repr=False)
     postgres_db: str = "maintidoc"
 
     # --- Qdrant ---
-    qdrant_host: str = "localhost"
+    qdrant_host: str = "127.0.0.1"
     qdrant_port: int = 6333
+    qdrant_api_key: str = Field(default="changeme_qdrant", repr=False)
+    # Prefix for collection names; the test suite uses "test_" so it never touches real vectors.
+    qdrant_collection_prefix: str = ""
 
     # --- MinIO ---
-    minio_endpoint: str = "localhost:9000"
+    minio_endpoint: str = "127.0.0.1:9000"
     minio_access_key: str = "maintidoc"
     minio_secret_key: str = Field(default="changeme_minio", repr=False)
     minio_secure: bool = False
+    minio_bucket: str = "maintidoc-documents"
 
     # --- MLflow ---
-    mlflow_tracking_uri: str = "http://localhost:5000"
+    mlflow_tracking_uri: str = "http://127.0.0.1:5000"
 
     # --- Ollama ---
     # Base URL is shared across profiles; model name is profile-specific.
@@ -65,11 +71,21 @@ class Settings(BaseSettings):
     text_embedding_model: str = "BAAI/bge-m3"
     visual_embedding_model: str = "jinaai/jina-clip-v2"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    # Fine-tuned reranker checkpoint (`maintidoc finetune-reranker`); used when the directory
+    # exists, otherwise the pretrained `reranker_model` is loaded.
+    finetuned_reranker_path: str = "models/reranker-finetuned"
+
+    # --- OCR of scanned pages (Tesseract + these language packs; see README) ---
+    ocr_languages: str = "fra+eng"
 
     # --- Security Secrets ---
     approval_secret_key: str = Field(default="changeme_approval_key", repr=False)
     # Lifetime of API session tokens (hours).
     session_ttl_hours: int = 12
+    # Bearer token for /metrics; when empty, /metrics is served to loopback clients only.
+    metrics_token: str = Field(default="", repr=False)
+    # Queries processed concurrently per API process; more are rejected with 503.
+    max_concurrent_queries: int = 4
     login_max_failures: int = 5
     login_lockout_minutes: int = 15
 
@@ -92,7 +108,12 @@ class Settings(BaseSettings):
             return self
         weak = [
             name
-            for name in ("postgres_password", "minio_secret_key", "approval_secret_key")
+            for name in (
+                "postgres_password",
+                "minio_secret_key",
+                "approval_secret_key",
+                "qdrant_api_key",
+            )
             if str(getattr(self, name)).startswith("changeme")
         ]
         if len(self.approval_secret_key) < 32 and "approval_secret_key" not in weak:

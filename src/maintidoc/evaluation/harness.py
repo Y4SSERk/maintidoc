@@ -127,8 +127,11 @@ def _eval_retrieval(
         if missing:
             reasons.append(f"answer missing {missing}")
         report = state.get("citation_report")
-        metrics["citations_valid"] = 1.0 if report is not None and report.is_valid else 0.0
-        if report is None or not report.is_valid:
+        # An answer without any citation is not "valid": it cannot be verified at all.
+        verified = report is not None and report.has_citations and report.is_valid
+        metrics["citations_valid"] = 1.0 if verified else 0.0
+        metrics["citation_count"] = float(report.total_citations if report else 0)
+        if not verified:
             status = report.verification_status if report else "no_report"
             reasons.append(f"citations: {status}")
 

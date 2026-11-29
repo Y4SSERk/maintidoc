@@ -4,6 +4,7 @@
     uv run maintidoc ingest manual.pdf --document-id SAN-MAN-001 --revision 1.1 \\
         --title "Manuel SAN-LAB 2000" --equipment-family SAN-LAB-2000
     uv run maintidoc evaluate [--dataset path.json] [--mlflow]
+    uv run maintidoc finetune-reranker --document-id SAN-MAN-001 [--epochs 2] [--mlflow]
     uv run maintidoc purge                            # retention policy (schedule nightly)
     uv run maintidoc mcp                              # MCP server over stdio
 """
@@ -51,6 +52,28 @@ def _cmd_evaluate(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_finetune_reranker(args: argparse.Namespace) -> int:
+    from maintidoc.experiment.reranker_adaptation import run_reranker_adaptation
+
+    reference = None
+    if args.reference_dataset != "none":
+        from maintidoc.evaluation.harness import load_dataset
+
+        reference = load_dataset(
+            None if args.reference_dataset == "builtin" else args.reference_dataset
+        )
+    report = run_reranker_adaptation(
+        args.document_id,
+        reference_dataset=reference,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        trainable_layers=args.trainable_layers or None,
+        log_to_mlflow=args.mlflow,
+    )
+    print(json.dumps({k: report[k] for k in ("ablation", "promoted", "decision")}, indent=2))
+    return 0
+
+
 def _cmd_purge(_: argparse.Namespace) -> int:
     from maintidoc.maintenance import purge
 
@@ -66,6 +89,10 @@ def _cmd_mcp(_: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Windows consoles default to cp1252; libraries printing emoji (MLflow) must not crash.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="maintidoc")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -86,6 +113,27 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--dataset", default=None, help="JSON dataset (default: built-in SAN set)")
     p.add_argument("--mlflow", action="store_true", help="Log metrics to MLflow")
     p.set_defaults(func=_cmd_evaluate)
+
+    p = sub.add_parser(
+        "finetune-reranker", help="Fine-tune the reranker; promote it only if it ranks better"
+    )
+    p.add_argument("--document-id", required=True)
+    p.add_argument("--epochs", type=int, default=2)
+    p.add_argument("--batch-size", type=int, default=8)
+    p.add_argument(
+        "--trainable-layers",
+        type=int,
+        default=4,
+        help="Top encoder layers to train (0 = all; small values fit CPU-only hosts)",
+    )
+    p.add_argument(
+        "--reference-dataset",
+        default="builtin",
+        help="Human-written questions the checkpoint must not regress on: 'builtin' "
+        "(SAN-MAN-001 reference set), a dataset JSON path, or 'none'",
+    )
+    p.add_argument("--mlflow", action="store_true", help="Log the run to MLflow")
+    p.set_defaults(func=_cmd_finetune_reranker)
 
     p = sub.add_parser("purge", help="Apply the retention policy (run periodically)")
     p.set_defaults(func=_cmd_purge)

@@ -30,6 +30,7 @@ def test_target_profile_accepts_strong_secrets() -> None:
         maintidoc_profile=Profile.TARGET,
         postgres_password="pg-strong-password",
         minio_secret_key="minio-strong-password",
+        qdrant_api_key="qdrant-strong-key",
         approval_secret_key="x" * 40,
         _env_file=None,  # type: ignore[call-arg]
     )
@@ -209,6 +210,27 @@ def test_invalid_citations_trigger_one_bounded_repair() -> None:
     assert "citations invalides" in model.generate.call_args.kwargs["system_prompt"]
 
 
+def test_answer_without_citations_gets_one_repair() -> None:
+    from maintidoc.retrieval.citation import CitationReport
+
+    orch, model = _orchestrator(["no citation", "cited"], [True, True])
+    reports = iter([CitationReport(), CitationReport(has_citations=True, total_citations=1)])
+    orch.retrieval.verify_citations.side_effect = lambda *a, **k: next(reports)  # type: ignore[attr-defined]
+    state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    assert state["final_response"] == "cited"
+    assert model.generate.call_count == 2
+    assert "ne citait aucune preuve" in model.generate.call_args.kwargs["system_prompt"]
+
+
+def test_explicit_abstention_is_not_repaired() -> None:
+    from maintidoc.retrieval.citation import CitationReport
+
+    orch, model = _orchestrator(["Preuves insuffisantes pour répondre."], [True])
+    orch.retrieval.verify_citations.side_effect = lambda *a, **k: CitationReport()  # type: ignore[attr-defined]
+    orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    assert model.generate.call_count == 1
+
+
 def test_repair_loop_stops_after_one_attempt() -> None:
     orch, model = _orchestrator(["bad", "still bad"], [False, False])
     state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
@@ -369,3 +391,148 @@ def test_ticket_draft_requires_ticket_create_permission() -> None:
         equipment_permissions=["read", "ticket_create"],
     )
     assert allowed["pending_approval"]["token"] == "token-abc"
+
+
+def test_model_slot_gives_up_at_request_deadline() -> None:
+    import threading
+    import time
+
+    from maintidoc.inference import MODEL_LOCK, QUERY_DEADLINE, ModelBusyError, model_slot
+
+    held, release = threading.Event(), threading.Event()
+
+    def hog() -> None:
+        with MODEL_LOCK:
+            held.set()
+            release.wait(5)
+
+    t = threading.Thread(target=hog)
+    t.start()
+    held.wait(5)
+    token = QUERY_DEADLINE.set(time.monotonic() + 0.2)
+    try:
+        start = time.monotonic()
+        with pytest.raises(ModelBusyError), model_slot():
+            pass
+        assert time.monotonic() - start < 1.0
+    finally:
+        QUERY_DEADLINE.reset(token)
+        release.set()
+        t.join()
+    with model_slot():  # free again once the holder is done
+        pass
+
+
+def test_workflow_sheds_request_when_models_stay_busy() -> None:
+    """The deadline must propagate through LangGraph into the model code."""
+    import threading
+    import time
+
+    from maintidoc.inference import MODEL_LOCK, model_slot
+    from maintidoc.orchestration.graph import OVERLOADED_MESSAGE, WorkflowOrchestrator
+
+    def search_needing_model(**_: object) -> list[RetrievedElement]:
+        with model_slot():
+            return []
+
+    retrieval = MagicMock()
+    retrieval.search_hybrid.side_effect = search_needing_model
+    orch = WorkflowOrchestrator(
+        settings=Settings(maintidoc_profile=Profile.DEV, query_timeout_seconds=1),
+        retrieval_service=retrieval,
+        mcp_service=MagicMock(),
+        approval_manager=MagicMock(),
+        model_client=MagicMock(),
+    )
+    held, release = threading.Event(), threading.Event()
+
+    def hog() -> None:
+        with MODEL_LOCK:
+            held.set()
+            release.wait(10)
+
+    t = threading.Thread(target=hog)
+    t.start()
+    held.wait(5)
+    try:
+        start = time.monotonic()
+        state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])
+        assert state["overloaded"] is True
+        assert state["final_response"] == OVERLOADED_MESSAGE
+        assert time.monotonic() - start < 3.0
+    finally:
+        release.set()
+        t.join()
+
+
+def test_api_sheds_load_with_503(api_client) -> None:
+    import asyncio
+
+    from maintidoc.api.app import app
+
+    client, orchestrator = api_client
+    headers = {"Authorization": "Bearer good"}
+    app.state.query_slots = asyncio.Semaphore(0)  # every slot taken
+    r = client.post("/query", data={"question": "Que signifie AL-01 ?"}, headers=headers)
+    assert r.status_code == 503 and r.headers["retry-after"] == "10"
+    orchestrator.run.assert_not_called()
+
+    app.state.query_slots = asyncio.Semaphore(1)
+    orchestrator.run.return_value = {"overloaded": True, "final_response": "busy"}
+    r = client.post("/query", data={"question": "Que signifie AL-01 ?"}, headers=headers)
+    assert r.status_code == 503
+
+
+def test_profile_mismatch_returns_503_and_degrades_health(api_client) -> None:
+    from maintidoc.api.app import app
+
+    client, orchestrator = api_client
+    headers = {"Authorization": "Bearer good"}
+    orchestrator.run.return_value = {
+        "misconfigured": True,
+        "error_detail": "index built with profile 'target'",
+        "final_response": "mal configuré",
+    }
+    r = client.post("/query", data={"question": "Que signifie AL-01 ?"}, headers=headers)
+    assert r.status_code == 503
+    assert "misconfigured" in r.json()["detail"]
+
+    svc = app.state.services
+    svc.qdrant = MagicMock()
+    svc.minio = MagicMock()
+    svc.postgres.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "DOC", "revision": "1", "embedding_profile": "target"}
+    }
+    anonymous = client.get("/health")
+    assert anonymous.status_code == 503  # load balancers / Docker healthchecks see "unhealthy"
+    body = anonymous.json()
+    assert body["status"] == "degraded" and body["checks"]["index_profile"] is False
+    assert "details" not in body  # no document IDs leaked to anonymous callers
+
+    authed = client.get("/health", headers=headers).json()
+    assert authed["details"]["index_profile"]["server_profile"] == "dev"
+
+
+def test_workflow_reports_profile_mismatch_instead_of_crashing() -> None:
+    from maintidoc.domain.models import EmbeddingProfileMismatchError
+    from maintidoc.orchestration.graph import MISCONFIGURED_MESSAGE
+
+    orch, model = _orchestrator(["unused"], [True])
+    orch.retrieval.resolve_scope.side_effect = EmbeddingProfileMismatchError("profile 'target'")  # type: ignore[attr-defined]
+    state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    assert state["misconfigured"] is True
+    assert state["final_response"] == MISCONFIGURED_MESSAGE
+    model.generate.assert_not_called()
+
+
+def test_metrics_require_token_or_loopback(api_client) -> None:
+    from maintidoc.api.app import app
+
+    client, _ = api_client
+    # TestClient's client host is "testclient": not loopback, no token configured -> 403
+    assert client.get("/metrics").status_code == 403
+    app.state.services.settings = Settings(maintidoc_profile=Profile.DEV, metrics_token="m-token")
+    assert client.get("/metrics").status_code == 401
+    assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
+    ok = client.get("/metrics", headers={"Authorization": "Bearer m-token"})
+    assert ok.status_code == 200

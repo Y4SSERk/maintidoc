@@ -19,6 +19,7 @@ class MinIOStorageAdapter:
 
     def __init__(self, settings: Settings | None = None) -> None:
         self.settings = settings or get_settings()
+        self.BUCKET_DOCUMENTS = self.settings.minio_bucket
         self.client = Minio(
             endpoint=self.settings.minio_endpoint,
             access_key=self.settings.minio_access_key,

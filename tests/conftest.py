@@ -14,6 +14,12 @@ import pytest
 # Smoke tests opt back into the configured runtime via MAINTIDOC_SMOKE_USE_ENV=1.
 if os.environ.get("MAINTIDOC_SMOKE_USE_ENV") != "1":
     os.environ["MAINTIDOC_PROFILE"] = "dev"
+    # Tests never write to the real stores: they get a throwaway database, prefixed Qdrant
+    # collections and their own bucket, all removed at the end of the session
+    # (tests/integration/conftest.py).
+    os.environ["POSTGRES_DB"] = os.environ.get("MAINTIDOC_TEST_POSTGRES_DB", "maintidoc_test")
+    os.environ["QDRANT_COLLECTION_PREFIX"] = "test_"
+    os.environ["MINIO_BUCKET"] = "maintidoc-test"
 # Fail fast instead of minutes of HTTP retries when MLflow is intentionally unreachable.
 os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
 os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "30")
@@ -42,7 +48,12 @@ def qdrant_client(settings):
     """Create a Qdrant client."""
     from qdrant_client import QdrantClient
 
-    client = QdrantClient(host=settings.qdrant_host, port=settings.qdrant_port)
+    client = QdrantClient(
+        host=settings.qdrant_host,
+        port=settings.qdrant_port,
+        api_key=settings.qdrant_api_key or None,
+        https=False,
+    )
     yield client
     client.close()
 

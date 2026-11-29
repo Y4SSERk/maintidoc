@@ -1,4 +1,4 @@
-"""Integration tests for M2 Increment 1 retrieval against SAN-MAN-001 Rev 1.1 corpus."""
+"""Retrieval channels against the reference corpus: full-text, exact codes, dense, visual."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from maintidoc.storage.postgres import PostgresStorageAdapter
 pytestmark = pytest.mark.integration
 
 
-class TestRetrievalIncrement1:
+class TestRetrievalChannels:
     """Verifies PostgreSQL lexical search, exact code lookup, and Qdrant vector retrieval."""
 
     def test_backfill_and_idempotent_execution(self, settings, pg_engine):

@@ -15,7 +15,11 @@ from uuid import UUID
 from maintidoc.config import Profile, Settings, get_settings
 from maintidoc.domain.models import EmbeddingProfileMismatchError, RetrievedElement
 from maintidoc.ingestion.embedder import EmbeddingService, get_embedding_service
-from maintidoc.retrieval.citation import CitationReport, CitationVerifier, format_untrusted_context
+from maintidoc.retrieval.citation import (
+    CitationReport,
+    CitationVerifier,
+    format_untrusted_context,
+)
 from maintidoc.retrieval.fusion import reciprocal_rank_fusion
 from maintidoc.retrieval.reranker import RerankerService, get_reranker_service
 from maintidoc.storage.postgres import PostgresStorageAdapter, extract_technical_identifiers
@@ -320,12 +324,18 @@ class RetrievalService:
         self, elements: list[RetrievedElement], scope: RetrievalScope | None = None
     ) -> str:
         """Format elements into [UNTRUSTED_DOCUMENT_DATA] context with per-revision labels."""
+        return format_untrusted_context(
+            elements, revision_label=self.revision_labels(elements, scope)
+        )
+
+    def revision_labels(
+        self, elements: list[RetrievedElement], scope: RetrievalScope | None = None
+    ) -> dict[UUID, str]:
+        """revision_id -> revision label for these elements (from the scope when available)."""
         if scope is None and elements:
             revs = self.postgres.get_active_revisions(list({e.document_id for e in elements}))
-            labels = {k: str(v["revision"]) for k, v in revs.items()}
-        else:
-            labels = scope.labels if scope else {}
-        return format_untrusted_context(elements, revision_label=labels)
+            return {k: str(v["revision"]) for k, v in revs.items()}
+        return scope.labels if scope else {}
 
     def verify_citations(
         self,

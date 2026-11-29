@@ -1,5 +1,4 @@
-"""Unit tests for new M4 components: TargetFineTuner, FineTunedRerankerService,
-TargetAblationRunner (mocked), and get_ablation_runner factory."""
+"""Reranker experiment components: fine-tuned reranker loading, factories, fine-tuner, results."""
 
 from __future__ import annotations
 

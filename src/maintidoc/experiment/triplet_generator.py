@@ -91,10 +91,6 @@ SAN_MAN_001_SPLITS: dict[str, set[int]] = {
 }
 
 
-# Backward-compatible name of the SAN-MAN-001 preset.
-SPLIT_DEFINITIONS = SAN_MAN_001_SPLITS
-
-
 def contiguous_page_splits(
     pages: set[int], train: float = 0.6, val: float = 0.15
 ) -> dict[str, set[int]]:
@@ -123,7 +119,7 @@ def _page_to_split(
     split_definitions: dict[str, set[int]] | None = None,
 ) -> str:
     """Map a page number to its designated split."""
-    mapping = split_definitions or SPLIT_DEFINITIONS
+    mapping = split_definitions or SAN_MAN_001_SPLITS
     for split_name, pages in mapping.items():
         if page in pages:
             return split_name

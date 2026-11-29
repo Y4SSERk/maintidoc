@@ -78,8 +78,9 @@ def test_format_untrusted_context_structure():
     assert formatted.endswith("[/UNTRUSTED_DOCUMENT_DATA]")
 
     # Provenance tags
-    assert "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 5 ELEM: P05-TAB01-R01]" in formatted
-    assert "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 3 ELEM: FIG-02]" in formatted
+    assert "=== EVIDENCE #1 ===\nCITE_AS: [1]\nELEMENT_ID: P05-TAB01-R01" in formatted
+    assert "=== EVIDENCE #2 ===\nCITE_AS: [2]\nELEMENT_ID: FIG-02" in formatted
+    assert "PAGE: 3" in formatted
     assert "ASSET_KEY: figures/SAN-MAN-001/1.1/FIG-02.png" in formatted
     assert "Chemin FC dégradé" in formatted
 

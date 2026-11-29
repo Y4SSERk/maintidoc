@@ -35,6 +35,16 @@ DB_CITATION_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
+# Evidence-number references written by the model: [1], [2, 3], [1-3], [#2], [Preuve 2],
+# (EVIDENCE #2). Small models follow this far more reliably than the canonical format; the
+# numbers are expanded into canonical citations in code (expand_numbered_citations).
+_NUM_LIST = r"#?\s*\d{1,2}(?:\s*(?:,|;|-|–|et|and)\s*#?\s*\d{1,2})*"  # noqa: RUF001 - en dash ranges
+NUMBERED_CITATION_PATTERN = re.compile(
+    rf"\[\s*(?:(?:EVIDENCE|PREUVE|SOURCE|REF)\s*)?(?P<nums>{_NUM_LIST})\s*\]"
+    rf"|\(\s*(?:EVIDENCE|PREUVE|SOURCE)\s*(?P<pnums>{_NUM_LIST})\s*\)",
+    re.IGNORECASE,
+)
+
 # Delimiters that retrieved content must never be able to forge (prompt-injection breakout).
 _DELIMITER_PATTERN = re.compile(
     r"\[\s*/?\s*(UNTRUSTED_DOCUMENT_DATA|HISTORICAL_INTERVENTIONS)\s*\]|^\s*===\s*EVIDENCE",
@@ -112,6 +122,133 @@ def parse_citations(text: str) -> list[ParsedCitation]:
     return parsed
 
 
+def canonical_citation(el: RetrievedElement, revision: str) -> str:
+    """Canonical, verifiable citation of one retrieved element."""
+    return f"[DOC: {el.document_id} REV: {revision} PAGE: {el.page_number} ELEM: {el.element_id}]"
+
+
+def _revision_of(el: RetrievedElement, revision_label: str | Mapping[UUID, str]) -> str:
+    if isinstance(revision_label, str):
+        return revision_label
+    return revision_label.get(el.revision_id, "?")
+
+
+def _parse_numbers(raw: str) -> list[int]:
+    nums: list[int] = []
+    for part in re.split(r"\s*(?:,|;|et|and)\s*", raw.replace("#", ""), flags=re.IGNORECASE):
+        bounds = [int(b) for b in re.split(r"\s*[-–]\s*", part.strip()) if b.strip()]  # noqa: RUF001
+        if len(bounds) == 2 and bounds[0] <= bounds[1] <= bounds[0] + 10:
+            nums.extend(range(bounds[0], bounds[1] + 1))
+        else:
+            nums.extend(bounds)
+    return list(dict.fromkeys(nums))
+
+
+def expand_numbered_citations(
+    text: str,
+    elements: list[RetrievedElement],
+    revision_label: str | Mapping[UUID, str] = "?",
+) -> tuple[str, list[str]]:
+    """Replace evidence-number references ([1], [2, 3]) with canonical citations.
+
+    Numbers refer to the `=== EVIDENCE #n ===` blocks of format_untrusted_context, built from
+    the same `elements` list. Returns the rewritten text and the references that point to no
+    evidence (kept verbatim; the caller reports them as invalid citations).
+    """
+    unresolved: list[str] = []
+
+    def repl(m: re.Match[str]) -> str:
+        nums = _parse_numbers(m.group("nums") or m.group("pnums"))
+        if not nums or any(not 1 <= n <= len(elements) for n in nums):
+            unresolved.append(m.group(0))
+            return m.group(0)
+        return " ".join(
+            canonical_citation(elements[n - 1], _revision_of(elements[n - 1], revision_label))
+            for n in nums
+        )
+
+    expanded = NUMBERED_CITATION_PATTERN.sub(repl, text)
+    # "[1][1]" or "[1] [1]" -> one citation.
+    return _REPEATED_CITATION.sub(r"\1", expanded), unresolved
+
+
+_REPEATED_CITATION = re.compile(r"(\[DOC:[^\]]+\])(?:\s*\1)+")
+_EVIDENCE_HEADER = re.compile(r"===\s*EVIDENCE\s*#\s*\d+\s*===", re.IGNORECASE)
+_FIELD_LINE = re.compile(
+    r"^\s*(CITE_AS|CITATION|ELEMENT_ID|DOCUMENT|PAGE|TYPE|ASSET_KEY)\s*:", re.IGNORECASE
+)
+_SCAFFOLD_LINE = re.compile(
+    r"^\s*(\[\s*/?\s*(UNTRUSTED_DOCUMENT_DATA|HISTORICAL_INTERVENTIONS)\s*\]|===[^=]{1,40}===)\s*$",
+    re.IGNORECASE,
+)
+_HIST_TAG = re.compile(r"\[HIST:[^\]]*\]", re.IGNORECASE)
+
+
+def clean_model_answer(text: str, allowed_history: set[str] | None = None) -> str:
+    """Remove prompt scaffolding a small model may echo into its answer.
+
+    Drops echoed evidence blocks (header, field lines and the quoted CONTENT up to the next
+    blank line), delimiter / banner lines, and [HIST: ...] tags that cite no supplied history
+    entry (`allowed_history`: the exact tags given to the model). Runs before
+    `expand_numbered_citations`, so an echoed "CITE_AS: [1]" never becomes a citation.
+    """
+    allowed = {a.upper() for a in (allowed_history or set())}
+    kept: list[str] = []
+    in_block = in_content = False
+    for line in text.splitlines():
+        if _EVIDENCE_HEADER.fullmatch(line.strip()):
+            in_block, in_content = True, False
+            continue
+        if in_block:
+            if in_content:
+                if line.strip():
+                    continue
+                in_block = in_content = False
+            elif _FIELD_LINE.match(line):
+                continue
+            elif re.match(r"^\s*CONTENT\s*:", line, re.IGNORECASE):
+                in_content = True
+                continue
+            else:
+                in_block = False
+        if _SCAFFOLD_LINE.match(line) or _FIELD_LINE.match(line):
+            continue
+        kept.append(_EVIDENCE_HEADER.sub("", line).rstrip())
+    cleaned = "\n".join(kept)
+    cleaned = _HIST_TAG.sub(lambda m: m.group(0) if m.group(0).upper() in allowed else "", cleaned)
+    # Gaps left by removed tags ("documentation , AL-04"); French spacing before ':' / ';' stays.
+    cleaned = re.sub(r"(?<=\S)[ \t]+(?=[.,])", "", re.sub(r"(?<=\S)[ \t]{2,}", " ", cleaned))
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def with_unresolved_references(report: CitationReport, unresolved: list[str]) -> CitationReport:
+    """Count evidence numbers that match no retrieved evidence as invalid citations."""
+    if not unresolved:
+        return report
+    extra = [
+        CitationVerificationResult(
+            citation=ref,
+            element_id="?",
+            is_valid=False,
+            status="unknown_evidence_number",
+            details=f"{ref} does not refer to any retrieved evidence",
+        )
+        for ref in dict.fromkeys(unresolved)
+    ]
+    return report.model_copy(
+        update={
+            "is_valid": False,
+            "has_citations": True,
+            "citations_valid": False,
+            "claims_grounded": False,
+            "verification_status": "invalid_citations",
+            "total_citations": report.total_citations + len(extra),
+            "invalid_count": report.invalid_count + len(extra),
+            "results": [*report.results, *extra],
+        }
+    )
+
+
 def neutralize_delimiters(content: str) -> str:
     """Defang delimiter look-alikes inside untrusted content so it cannot close its block."""
     return _DELIMITER_PATTERN.sub(
@@ -134,17 +271,10 @@ def format_untrusted_context(
 
     lines: list[str] = ["[UNTRUSTED_DOCUMENT_DATA]"]
     for idx, el in enumerate(elements, start=1):
-        rev = (
-            revision_label
-            if isinstance(revision_label, str)
-            else revision_label.get(el.revision_id, "?")
-        )
-        citation = (
-            f"[DOC: {el.document_id} REV: {rev} PAGE: {el.page_number} ELEM: {el.element_id}]"
-        )
+        rev = _revision_of(el, revision_label)
         lines += [
             f"=== EVIDENCE #{idx} ===",
-            f"CITATION: {citation}",
+            f"CITE_AS: [{idx}]",
             f"ELEMENT_ID: {el.element_id}",
             f"DOCUMENT: {el.document_id} (Revision {rev})",
             f"PAGE: {el.page_number}",

@@ -15,6 +15,7 @@ import json
 import secrets
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import lru_cache
 from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
@@ -67,7 +68,10 @@ def verify_password(password: str, stored: str) -> bool:
 
 
 # Verified against when the username does not exist, so both paths cost one scrypt.
-_DUMMY_HASH = hash_password("dummy-password-for-timing")
+@lru_cache(maxsize=1)
+def _dummy_hash() -> str:
+    """Computed on first login only (not at import), then reused."""
+    return hash_password("dummy-password-for-timing")
 
 
 def _token_hash(token: str) -> str:
@@ -99,13 +103,14 @@ def audit(
     resource_type: str | None = None,
     resource_id: str | None = None,
     details: dict[str, Any] | None = None,
+    ip_address: str | None = None,
 ) -> None:
     """Append a minimal audit record inside the caller's transaction (no free-text content)."""
     conn.execute(
         text(
             """
-            INSERT INTO audit_log (user_id, action, resource_type, resource_id, details)
-            VALUES (:user_id, :action, :rtype, :rid, :details)
+            INSERT INTO audit_log (user_id, action, resource_type, resource_id, details, ip_address)
+            VALUES (:user_id, :action, :rtype, :rid, :details, :ip)
             """
         ),
         {
@@ -114,6 +119,7 @@ def audit(
             "rtype": resource_type,
             "rid": resource_id,
             "details": json.dumps(details or {}),
+            "ip": ip_address[:45] if ip_address else None,
         },
     )
 
@@ -134,7 +140,7 @@ class AuthService:
             if res.rowcount != 1:
                 raise AuthError(f"Unknown user {username!r}")
 
-    def _recent_failures(self, username: str) -> int:
+    def _recent_failures(self, username: str, client_ip: str | None) -> int:
         with self.engine.connect() as conn:
             return int(
                 conn.execute(
@@ -142,22 +148,31 @@ class AuthService:
                         """
                         SELECT COUNT(*) FROM audit_log
                         WHERE action = 'LOGIN_FAILED' AND resource_id = :u
+                          AND ip_address IS NOT DISTINCT FROM CAST(:ip AS varchar)
                           AND event_time > NOW() - make_interval(mins => :mins)
                         """
                     ),
-                    {"u": username, "mins": self.settings.login_lockout_minutes},
+                    {
+                        "u": username,
+                        "ip": client_ip[:45] if client_ip else None,
+                        "mins": self.settings.login_lockout_minutes,
+                    },
                 ).scalar_one()
             )
 
-    def login(self, username: str, password: str) -> tuple[str, Principal]:
+    def login(
+        self, username: str, password: str, client_ip: str | None = None
+    ) -> tuple[str, Principal]:
         """Verify credentials and open a session. Returns (opaque token, principal).
 
-        - Lockout: after `login_max_failures` failures within `login_lockout_minutes`, the
-          account is refused (counted in the database, so it holds across processes).
+        - Lockout: after `login_max_failures` failures within `login_lockout_minutes` from the
+          same client IP, that IP is refused for that account (counted in the database, so it
+          holds across processes). Keying on the IP stops brute force without letting anyone
+          lock a colleague out from another machine.
         - Unknown users still pay the scrypt cost, so timing does not reveal valid usernames.
         - Failures are audited in their own transaction (never rolled back with the login).
         """
-        if self._recent_failures(username) >= self.settings.login_max_failures:
+        if self._recent_failures(username, client_ip) >= self.settings.login_max_failures:
             raise AuthError("Too many failed attempts; try again later")
 
         with self.engine.connect() as conn:
@@ -172,10 +187,17 @@ class AuthService:
                 .mappings()
                 .first()
             )
-        ok = verify_password(password, row["password_hash"] if row else _DUMMY_HASH)
+        ok = verify_password(password, row["password_hash"] if row else _dummy_hash())
         if not row or not row["is_active"] or not ok:
             with self.engine.begin() as conn:
-                audit(conn, row["id"] if row else None, "LOGIN_FAILED", "user", username)
+                audit(
+                    conn,
+                    row["id"] if row else None,
+                    "LOGIN_FAILED",
+                    "user",
+                    username,
+                    ip_address=client_ip,
+                )
             raise AuthError("Invalid credentials")
 
         groups = ROLE_ACCESS_GROUPS.get(row["role"], ["default"])
@@ -195,7 +217,7 @@ class AuthService:
                     "exp": datetime.now(UTC) + timedelta(hours=self.settings.session_ttl_hours),
                 },
             )
-            audit(conn, row["id"], "LOGIN", "user", username)
+            audit(conn, row["id"], "LOGIN", "user", username, ip_address=client_ip)
             principal = self._principal(conn, row["id"], row["username"], row["role"], groups)
         return token, principal
 

@@ -68,12 +68,8 @@ class TestDocumentIngestionPipeline:
 
         # 3. Verify Qdrant Points
         qdrant = QdrantStorageAdapter(settings)
-        text_points = qdrant.count_revision_points(
-            QdrantStorageAdapter.TEXT_COLLECTION, result.revision_id
-        )
-        visual_points = qdrant.count_revision_points(
-            QdrantStorageAdapter.VISUAL_COLLECTION, result.revision_id
-        )
+        text_points = qdrant.count_revision_points(qdrant.TEXT_COLLECTION, result.revision_id)
+        visual_points = qdrant.count_revision_points(qdrant.VISUAL_COLLECTION, result.revision_id)
         assert text_points > 0
         assert visual_points >= 5
         assert text_points + visual_points == result.element_count
