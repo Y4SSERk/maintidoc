@@ -2,10 +2,18 @@
 
 from __future__ import annotations
 
+import importlib.util
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
+requires_ml = pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="needs the `ml` extra (sentence-transformers, torch)",
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -107,6 +115,7 @@ class TestFineTunedRerankerService:
         assert isinstance(svc.delegate, SentenceTransformerRerankerService)
         assert svc.delegate.model_name_or_path == "BAAI/bge-reranker-v2-m3"
 
+    @requires_ml
     def test_loads_from_existing_path(self, tmp_path: Path) -> None:
         """When the checkpoint directory exists and is non-empty, it is loaded."""
         from maintidoc.retrieval.reranker import (
@@ -128,6 +137,7 @@ class TestFineTunedRerankerService:
         assert isinstance(delegate, SentenceTransformerRerankerService)
         assert delegate.model_name_or_path == str(ckpt_dir)
 
+    @requires_ml
     def test_fallback_on_load_error(self, tmp_path: Path) -> None:
         """If CrossEncoder init raises, falls back to pretrained."""
         from maintidoc.retrieval.reranker import (

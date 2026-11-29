@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import importlib.util
 import math
 
 import pytest
 
 from maintidoc.ingestion.embedder import FastDevEmbeddingService
+
+# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
+requires_ml = pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="needs the `ml` extra (sentence-transformers, torch)",
+)
 
 
 @pytest.mark.unit
@@ -163,6 +171,7 @@ def test_target_embedding_service_image_rgb_conversion() -> None:
 
 
 @pytest.mark.unit
+@requires_ml
 def test_target_embedding_service_model_loading_failure_not_silent() -> None:
     from unittest.mock import patch
 
@@ -180,6 +189,7 @@ def test_target_embedding_service_model_loading_failure_not_silent() -> None:
 
 
 @pytest.mark.unit
+@requires_ml
 def test_target_embedding_service_visual_model_failure_not_silent() -> None:
     from io import BytesIO
     from unittest.mock import patch

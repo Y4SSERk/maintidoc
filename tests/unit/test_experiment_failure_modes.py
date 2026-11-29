@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -17,6 +18,13 @@ from maintidoc.retrieval.reranker import (
     FineTunedRerankerService,
     NoOpRerankerService,
     SentenceTransformerRerankerService,
+)
+
+# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
+requires_ml = pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="needs the `ml` extra (sentence-transformers, torch)",
 )
 
 pytestmark = pytest.mark.unit
@@ -43,6 +51,7 @@ class TestCheckpointFailureModes:
         with pytest.raises(FileNotFoundError, match=r"checkpoint path.*does not exist or is empty"):
             _ = svc.delegate
 
+    @requires_ml
     def test_corrupted_checkpoint_strict_raises_runtimeerror(self, tmp_path: Path) -> None:
         """In strict mode, a corrupted checkpoint that fails model loading raises RuntimeError."""
         corrupt_dir = tmp_path / "corrupt_ckpt"
@@ -162,6 +171,7 @@ class TestDeterministicSeedBehavior:
 
 
 class TestInvalidModelConfiguration:
+    @requires_ml
     def test_invalid_model_name_raises(self, tmp_path: Path) -> None:
         """Initializing TargetFineTuner with a non-existent HuggingFace repo should fail on train."""
         tuner = TargetFineTuner(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib.util
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
@@ -13,6 +14,13 @@ from maintidoc.ingestion.chunker import DocumentChunker
 from maintidoc.ingestion.extractor import ensure_unique_element_ids
 from maintidoc.retrieval.citation import CitationVerifier, format_untrusted_context
 from maintidoc.security.auth import Principal, hash_password, verify_password
+
+# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
+requires_ml = pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="needs the `ml` extra (sentence-transformers, torch)",
+)
 
 pytestmark = pytest.mark.unit
 
@@ -344,6 +352,7 @@ def test_model_failure_degrades_gracefully() -> None:
     assert state.get("citation_report") is None
 
 
+@requires_ml
 def test_concurrent_first_use_loads_model_once() -> None:
     import threading
     import time
