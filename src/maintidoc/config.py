@@ -53,11 +53,27 @@ class Settings(BaseSettings):
     ollama_base_url: str = "http://localhost:11434"
     # Override with a larger model on a GPU server, e.g. OLLAMA_MODEL=llama3.1:8b.
     ollama_model: str = "llama3.2"
+    # How long Ollama keeps the model in memory after a call. Ollama's own default (5 min)
+    # makes the next question after a pause reload the weights first.
+    ollama_keep_alive: str = "30m"
+    # Default context window (tokens). MaintiDoc prompts are ~700-1300 tokens; a call whose
+    # prompt would not fit gets a larger window automatically (never a truncated prompt).
+    ollama_num_ctx: int = 2048
+    # Maximum answer length (tokens). On CPU every token costs ~0.25 s, but the longest good
+    # answers of the evaluation need ~300 tokens: lowering this cuts them.
+    ollama_num_predict: int = 384
 
     # --- Models (override to trade quality for RAM/latency; compare with `evaluate`) ---
     text_embedding_model: str = "BAAI/bge-m3"
     visual_embedding_model: str = "jinaai/jina-clip-v2"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    # Exact Hugging Face commits loaded for each model. Without a pin, an upstream update of the
+    # model repository would silently change the query vectors against an existing index. The
+    # embedding revisions are part of the index identity (`embedding_model_id`): changing one
+    # requires re-ingesting. An empty value loads the repository's latest version (unpinned).
+    text_embedding_revision: str = "5617a9f61b028005a4858fdac845db406aefb181"
+    visual_embedding_revision: str = "e10d47f5691d0454a0fb5d13f46f2199b74cb436"
+    reranker_revision: str = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
     # Fine-tuned reranker checkpoint (`maintidoc finetune-reranker`); used when the directory
     # exists, otherwise the pretrained `reranker_model` is loaded.
     finetuned_reranker_path: str = "models/reranker-finetuned"

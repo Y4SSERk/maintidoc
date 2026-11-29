@@ -11,7 +11,7 @@ from typing import Any
 import streamlit as st
 from PIL import Image, UnidentifiedImageError
 
-from maintidoc.application import ask, build_services
+from maintidoc.application import ask_streaming, build_services
 from maintidoc.config import get_settings
 from maintidoc.security.auth import AuthError, Principal
 
@@ -120,12 +120,13 @@ def check_services_health(services: dict[str, Any]) -> dict[str, bool]:
     return status
 
 
-def _badge(ok: bool) -> str:
-    return (
-        '<span class="status-badge-ok">Operational</span>'
-        if ok
-        else '<span class="status-badge-err">Unavailable</span>'
-    )
+def _badge(ok: bool, optional: bool = False) -> str:
+    if ok:
+        return '<span class="status-badge-ok">Operational</span>'
+    if optional:
+        # Started on demand (compose profile "experiment"): stopped is the normal state.
+        return '<span style="color: #94A3B8; font-size: 0.8rem;">Not started (optional)</span>'
+    return '<span class="status-badge-err">Unavailable</span>'
 
 
 def _card(title: str, text: str, border: str, title_color: str = "#F1F5F9") -> None:
@@ -314,19 +315,29 @@ def _render_chat_tab(services: dict[str, Any], principal: Principal, equipment_i
             st.warning("Please enter a question or upload at least one image before submitting.")
         else:
             state: dict[str, Any] | None = None
+            draft_box = st.empty()
             with st.spinner("Multimodal retrieval and citation verification in progress..."):
                 try:
-                    state = dict(
-                        ask(
-                            services["app"],
-                            principal,
-                            user_query,
-                            equipment_id,
-                            valid_image_bytes or None,
-                        )
-                    )
+                    draft = ""
+                    for kind, payload in ask_streaming(
+                        services["app"],
+                        principal,
+                        user_query,
+                        equipment_id,
+                        valid_image_bytes or None,
+                    ):
+                        if kind == "draft":
+                            draft = ""
+                        elif kind == "token":
+                            draft += payload
+                            # Unverified until the citation check: shown as a draft only.
+                            draft_box.markdown(f"_Draft — citations being verified…_\n\n{draft}")
+                        else:
+                            state = dict(payload)
                 except Exception as exc:
                     st.error(f"Multimodal processing failed: {exc}")
+                finally:
+                    draft_box.empty()
 
             if state is not None:
                 if state.get("is_blocked"):
@@ -702,7 +713,7 @@ def main() -> None:
         ):
             with col:
                 st.caption(label)
-                st.markdown(_badge(ok), unsafe_allow_html=True)
+                st.markdown(_badge(ok, optional=label.startswith("MLflow")), unsafe_allow_html=True)
 
         st.divider()
         st.markdown(

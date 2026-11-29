@@ -44,17 +44,42 @@ def _cmd_ingest(args: argparse.Namespace) -> int:
     return 0 if result.status in {"active", "unchanged"} else 1
 
 
+def _require_mlflow() -> None:
+    """Check MLflow before a long run, not after it (MLflow is started on demand)."""
+    from maintidoc.config import get_settings
+    from maintidoc.experiment.tracking import require_mlflow
+
+    try:
+        require_mlflow(get_settings().mlflow_tracking_uri)
+    except RuntimeError as exc:
+        raise SystemExit(f"error: {exc}") from None
+
+
 def _cmd_evaluate(args: argparse.Namespace) -> int:
     from maintidoc.evaluation.harness import load_dataset, run_evaluation
 
+    if args.mlflow:
+        _require_mlflow()
     report = run_evaluation(load_dataset(args.dataset), log_to_mlflow=args.mlflow)
-    print(json.dumps(report.summary(), indent=2, ensure_ascii=False))
+    summary = report.summary()
+    print(json.dumps(summary, indent=2, ensure_ascii=False))
+    if args.check_targets:
+        from maintidoc.evaluation.harness import target_failures
+
+        failures = target_failures(summary)
+        for failure in failures:
+            print(f"QUALITY GATE FAILED: {failure}", file=sys.stderr)
+        if failures:
+            return 1
+        print("Quality gate passed: every metric meets its target.", file=sys.stderr)
     return 0
 
 
 def _cmd_finetune_reranker(args: argparse.Namespace) -> int:
     from maintidoc.experiment.reranker_adaptation import run_reranker_adaptation
 
+    if args.mlflow:
+        _require_mlflow()
     reference = None
     if args.reference_dataset != "none":
         from maintidoc.evaluation.harness import load_dataset
@@ -112,6 +137,11 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("evaluate", help="Run the retrieval/answer evaluation harness")
     p.add_argument("--dataset", default=None, help="JSON dataset (default: built-in SAN set)")
     p.add_argument("--mlflow", action="store_true", help="Log metrics to MLflow")
+    p.add_argument(
+        "--check-targets",
+        action="store_true",
+        help="Exit with status 1 if a metric is below its target (quality gate)",
+    )
     p.set_defaults(func=_cmd_evaluate)
 
     p = sub.add_parser(

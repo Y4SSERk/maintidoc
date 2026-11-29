@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import warnings
 from functools import lru_cache
 from typing import Any, Protocol
@@ -10,6 +11,69 @@ import numpy as np
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.inference import model_slot
+
+logger = logging.getLogger(__name__)
+
+_LORA_PROBE = "Schéma de câblage du contrôleur A"
+
+
+def _lora_layers(model: Any) -> list[Any]:
+    """Modules whose weight carries a task-LoRA parametrization (Jina's XLM-RoBERTa flash)."""
+    layers = []
+    for module in model.modules():
+        params = getattr(module, "parametrizations", None)
+        if params is not None and "weight" in params and hasattr(params.weight[0], "lora_forward"):
+            layers.append(module)
+    return layers
+
+
+def merge_task_lora(model: Any) -> bool:
+    """Fold the LoRA adapter of the task the text encoder uses into its weights, once.
+
+    Jina CLIP v2's text tower re-applies its task adapter to every weight matrix (embedding
+    table included) on every call, which costs seconds per query on CPU whatever the text
+    length. When a single task is used, merging it once gives the same vectors for a fraction
+    of the cost. Returns True when merged; the caller verifies the vectors are unchanged.
+    """
+    import torch
+
+    layers = _lora_layers(model)
+    if not layers:
+        return False
+    seen: set[int] = set()
+    originals = []
+    for layer in layers:
+        param = layer.parametrizations.weight[0]
+        original = param.lora_forward
+
+        def recording(x: Any, current_task: Any, _orig: Any = original) -> Any:
+            seen.add(int(current_task))
+            return _orig(x, current_task=current_task)
+
+        originals.append((param, original))
+        param.lora_forward = recording
+    try:
+        model.encode([_LORA_PROBE], normalize_embeddings=True)
+    finally:
+        for param, original in originals:
+            param.lora_forward = original
+    if len(seen) != 1:
+        logger.info("Jina text LoRA not merged: tasks used %s", sorted(seen))
+        return False
+    task = seen.pop()
+
+    def merged(x: Any, current_task: Any, _task: int = task) -> Any:
+        if int(current_task) != _task:
+            raise RuntimeError(f"LoRA merged for task {_task}, called with {current_task}")
+        return x
+
+    with torch.no_grad():
+        for layer in layers:
+            weight = layer.parametrizations.weight
+            param = weight[0]
+            weight.original.copy_(param.lora_forward(weight.original, current_task=task))
+            param.lora_forward = merged
+    return True
 
 
 class EmbeddingService(Protocol):
@@ -43,9 +107,19 @@ class EmbeddingService(Protocol):
         ...
 
 
-def embedding_model_id(text_model: str, visual_model: str) -> str:
-    """Identity of the vectors an embedder produces (stored with every ingested revision)."""
-    return f"{text_model}|{visual_model}"
+def embedding_model_id(
+    text_model: str, visual_model: str, text_revision: str = "", visual_revision: str = ""
+) -> str:
+    """Identity of the vectors an embedder produces (stored with every ingested revision).
+
+    Includes the pinned model commits: the same model name at another commit can produce
+    different vectors, which must not be mixed with an existing index.
+    """
+
+    def _part(name: str, rev: str) -> str:
+        return f"{name}@{rev}" if rev else name
+
+    return f"{_part(text_model, text_revision)}|{_part(visual_model, visual_revision)}"
 
 
 def _check_ram(min_free_gib: float = 1.0) -> None:
@@ -97,13 +171,19 @@ class SentenceTransformerEmbeddingService:
         text_model_name: str = "BAAI/bge-m3",
         visual_model_name: str = "jinaai/jina-clip-v2",
         target_dim: int = 1024,
+        text_revision: str = "",
+        visual_revision: str = "",
     ) -> None:
         # Guard runs before any weight is touched so we fail fast.
         _check_ram(min_free_gib=1.0)
 
         self.text_model_name = text_model_name
         self.visual_model_name = visual_model_name
-        self.model_id = embedding_model_id(text_model_name, visual_model_name)
+        self.text_revision = text_revision or None
+        self.visual_revision = visual_revision or None
+        self.model_id = embedding_model_id(
+            text_model_name, visual_model_name, text_revision, visual_revision
+        )
         self.target_dim = target_dim
         self._text_model: Any = None
         self._visual_model: Any = None
@@ -113,18 +193,51 @@ class SentenceTransformerEmbeddingService:
             if self._text_model is None:
                 from sentence_transformers import SentenceTransformer
 
-                self._text_model = SentenceTransformer(self.text_model_name)
+                self._text_model = SentenceTransformer(
+                    self.text_model_name, revision=self.text_revision
+                )
             return self._text_model
 
     def _get_visual_model(self) -> Any:
         with model_slot():
             if self._visual_model is None:
-                from sentence_transformers import SentenceTransformer
-
-                self._visual_model = SentenceTransformer(
-                    self.visual_model_name, trust_remote_code=True
-                )
+                self._visual_model = self._load_visual_model()
             return self._visual_model
+
+    def _load_visual_model(self) -> Any:
+        """Load Jina CLIP and merge its text-task adapter if that leaves the vectors unchanged."""
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(
+            self.visual_model_name, revision=self.visual_revision, trust_remote_code=True
+        )
+        before = model.encode([_LORA_PROBE], normalize_embeddings=True)[0]
+        try:
+            merged = merge_task_lora(model)
+        except Exception:
+            logger.exception("Jina text LoRA merge failed; reloading the unmerged model")
+            return SentenceTransformer(
+                self.visual_model_name, revision=self.visual_revision, trust_remote_code=True
+            )
+        if not merged:
+            return model
+        after = model.encode([_LORA_PROBE], normalize_embeddings=True)[0]
+        similarity = float(np.dot(before, after))
+        if similarity < 0.9999:
+            logger.error(
+                "Jina text LoRA merge changed the vectors (cosine %.6f); reloading unmerged",
+                similarity,
+            )
+            return SentenceTransformer(
+                self.visual_model_name, revision=self.visual_revision, trust_remote_code=True
+            )
+        logger.info("Jina text LoRA merged once at load (probe cosine %.6f)", similarity)
+        return model
+
+    def warm_up(self) -> None:
+        """Load both encoders now instead of on the first query."""
+        self._get_text_model()
+        self._get_visual_model()
 
     @staticmethod
     def _encode(model: Any, inputs: list[Any]) -> list[list[float]]:
@@ -179,12 +292,21 @@ class SentenceTransformerEmbeddingService:
 
 
 @lru_cache(maxsize=2)
-def _shared_service(text_model: str, visual_model: str) -> SentenceTransformerEmbeddingService:
+def _shared_service(
+    text_model: str, visual_model: str, text_revision: str, visual_revision: str
+) -> SentenceTransformerEmbeddingService:
     """One process-wide embedder per model pair: ingestion and retrieval share weights."""
-    return SentenceTransformerEmbeddingService(text_model, visual_model)
+    return SentenceTransformerEmbeddingService(
+        text_model, visual_model, text_revision=text_revision, visual_revision=visual_revision
+    )
 
 
 def get_embedding_service(settings: Settings | None = None) -> EmbeddingService:
     """Shared embedding service for the configured models (loaded lazily, never simulated)."""
     cfg = settings or get_settings()
-    return _shared_service(cfg.text_embedding_model, cfg.visual_embedding_model)
+    return _shared_service(
+        cfg.text_embedding_model,
+        cfg.visual_embedding_model,
+        cfg.text_embedding_revision,
+        cfg.visual_embedding_revision,
+    )

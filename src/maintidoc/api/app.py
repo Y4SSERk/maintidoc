@@ -11,21 +11,29 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from starlette.concurrency import run_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from maintidoc import __version__
-from maintidoc.application import Services, ask, build_services
+from maintidoc.application import (
+    Services,
+    ask,
+    ask_streaming,
+    build_services,
+    warm_up_models,
+)
 from maintidoc.config import get_settings
 from maintidoc.observability import METRICS, configure_logging
 from maintidoc.security.auth import AuthError, Principal
@@ -34,6 +42,8 @@ if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
     from starlette.responses import Response
+
+    from maintidoc.orchestration.graph import AssistantState
 
 logger = logging.getLogger("maintidoc.api")
 
@@ -52,6 +62,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Admission control: queries beyond this many in flight are shed with 503 instead of
     # queueing in the worker pool (which would also starve /health).
     app.state.query_slots = asyncio.Semaphore(app.state.services.settings.max_concurrent_queries)
+    # Load the models in the background: the API (and /health) answers right away.
+    threading.Thread(
+        target=warm_up_models, args=(app.state.services,), name="model-warm-up", daemon=True
+    ).start()
     yield
 
 
@@ -169,8 +183,12 @@ class TicketCreate(TicketProposal):
 def _expected_embedding_model(svc: Services) -> str:
     from maintidoc.ingestion.embedder import embedding_model_id
 
+    cfg = svc.settings
     return embedding_model_id(
-        svc.settings.text_embedding_model, svc.settings.visual_embedding_model
+        cfg.text_embedding_model,
+        cfg.visual_embedding_model,
+        cfg.text_embedding_revision,
+        cfg.visual_embedding_revision,
     )
 
 
@@ -314,6 +332,83 @@ async def query(
     images: Annotated[list[UploadFile] | None, File()] = None,
 ) -> QueryResponse:
     """Ask the assistant. Optional inspection photos (PNG/JPEG/WebP, <= 8 MB, max 3)."""
+    image_bytes = await _read_query_inputs(question, images)
+    slots = _query_slots(request)
+    try:
+        async with slots:
+            state = await run_in_threadpool(
+                ask, svc, user, question, equipment_id, image_bytes, document_ids or None
+            )
+    except AuthError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    _raise_for_service_state(state)
+    return _query_response(state)
+
+
+@app.post("/query/stream")
+async def query_stream(
+    request: Request,
+    user: UserDep,
+    svc: SvcDep,
+    question: Annotated[str, Form(max_length=2000)] = "",
+    equipment_id: Annotated[str, Form(max_length=100)] = "",
+    document_ids: Annotated[list[str] | None, Form()] = None,
+    images: Annotated[list[UploadFile] | None, File()] = None,
+) -> StreamingResponse:
+    """Ask the assistant and receive the answer as it is written (NDJSON, one event per line).
+
+    Events: {"type": "draft"} when a generation starts (a citation repair starts a new one),
+    {"type": "token", "text": ...} as text arrives, then {"type": "final", ...} with the same
+    fields as /query, or {"type": "error", "status": ..., "detail": ...}. Draft text is NOT
+    verified: clients must show it as a draft and replace it with the final answer.
+    """
+    image_bytes = await _read_query_inputs(question, images)
+    eq_id = equipment_id.strip().upper()
+    # Checked before streaming starts, so that a refusal is a plain HTTP 403.
+    if eq_id and not user.can(eq_id, "read"):
+        raise HTTPException(403, f"No access to equipment {eq_id}")
+    slots = _query_slots(request)
+
+    async def events() -> AsyncIterator[str]:
+        # The slot is taken inside the generator so it is always released, even if the
+        # client disconnects; a request racing past the check above waits for a slot.
+        await slots.acquire()
+        try:
+            stream = ask_streaming(
+                svc, user, question, equipment_id, image_bytes, document_ids or None
+            )
+            async for kind, payload in iterate_in_threadpool(stream):
+                if kind == "draft":
+                    yield _ndjson({"type": "draft"})
+                elif kind == "token":
+                    yield _ndjson({"type": "token", "text": payload})
+                else:
+                    try:
+                        _raise_for_service_state(payload)
+                    except HTTPException as exc:
+                        yield _ndjson(
+                            {"type": "error", "status": exc.status_code, "detail": exc.detail}
+                        )
+                    else:
+                        final = _query_response(payload).model_dump(mode="json")
+                        yield _ndjson({"type": "final", **final})
+        except AuthError as exc:
+            yield _ndjson({"type": "error", "status": 403, "detail": str(exc)})
+        except Exception:
+            logger.exception("Streaming query failed")
+            yield _ndjson({"type": "error", "status": 500, "detail": "Internal error"})
+        finally:
+            slots.release()
+
+    return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+def _ndjson(event: dict[str, Any]) -> str:
+    return json.dumps(event, ensure_ascii=False) + "\n"
+
+
+async def _read_query_inputs(question: str, images: list[UploadFile] | None) -> list[bytes]:
+    """Validate the uploaded photos and require a question or an image."""
     image_bytes: list[bytes] = []
     for upload in (images or [])[: MAX_IMAGES + 1]:
         if upload.content_type not in ALLOWED_IMAGE_TYPES:
@@ -326,20 +421,25 @@ async def query(
         raise HTTPException(413, f"At most {MAX_IMAGES} images")
     if not question.strip() and not image_bytes:
         raise HTTPException(422, "Provide a question or at least one image")
+    return image_bytes
+
+
+def _query_slots(request: Request) -> asyncio.Semaphore:
+    """Admission control: shed with 503 instead of queueing when every slot is taken."""
     slots: asyncio.Semaphore = request.app.state.query_slots
     if slots.locked():
         raise HTTPException(503, "Assistant busy, retry shortly", headers=_RETRY_AFTER)
-    try:
-        async with slots:
-            state = await run_in_threadpool(
-                ask, svc, user, question, equipment_id, image_bytes, document_ids or None
-            )
-    except AuthError as exc:
-        raise HTTPException(403, str(exc)) from exc
+    return slots
+
+
+def _raise_for_service_state(state: AssistantState) -> None:
     if state.get("overloaded"):
         raise HTTPException(503, "Assistant busy, retry shortly", headers=_RETRY_AFTER)
     if state.get("misconfigured"):
         raise HTTPException(503, f"Service misconfigured: {state.get('error_detail', '')}")
+
+
+def _query_response(state: AssistantState) -> QueryResponse:
     report = state.get("citation_report")
     tracker = state.get("budget_tracker")
     intent = state.get("intent")

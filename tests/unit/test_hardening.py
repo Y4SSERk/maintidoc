@@ -229,6 +229,21 @@ def test_answer_without_citations_gets_one_repair() -> None:
     assert "ne citait aucune preuve" in model.generate.call_args.kwargs["system_prompt"]
 
 
+def test_prompt_starts_with_the_same_fixed_instructions_on_every_call() -> None:
+    from maintidoc.orchestration.graph import ANSWER_INSTRUCTIONS
+
+    orch, model = _orchestrator(["bad [P99-X-01]", "good"], [False, True])
+    orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    prompts = [c.kwargs["system_prompt"] for c in model.generate.call_args_list]
+    # First answer and repair share the exact prefix, so Ollama re-reads only what follows.
+    assert len(prompts) == 2
+    assert all(p.startswith(ANSWER_INSTRUCTIONS) for p in prompts)
+    assert "{" not in ANSWER_INSTRUCTIONS  # nothing per-request is formatted into it
+    # Copying an evidence block ends the generation instead of wasting minutes of CPU.
+    stops = model.generate.call_args.kwargs["stop"]
+    assert "CITE_AS:" in stops and "[UNTRUSTED_DOCUMENT_DATA]" in stops
+
+
 def test_explicit_abstention_is_not_repaired() -> None:
     from maintidoc.retrieval.citation import CitationReport
 
@@ -500,6 +515,58 @@ def test_api_sheds_load_with_503(api_client) -> None:
     assert r.status_code == 503
 
 
+def test_api_streams_draft_then_verified_answer(api_client) -> None:
+    import asyncio
+    import json
+
+    from maintidoc.api.app import app
+    from maintidoc.orchestration.model_client import TOKEN_SINK
+
+    client, orchestrator = api_client
+    headers = {"Authorization": "Bearer good"}
+
+    def run(**_: object) -> dict[str, object]:
+        sink = TOKEN_SINK.get()
+        assert sink is not None  # the workflow sees the request's sink
+        sink("draft", "")
+        sink("token", "Brouillon ")
+        sink("token", "non vérifié")
+        return {"intent": "document_retrieval", "final_response": "Réponse vérifiée [1]"}
+
+    orchestrator.run.side_effect = run
+    r = client.post("/query/stream", data={"question": "AL-01 ?"}, headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in r.text.splitlines()]
+    assert [e["type"] for e in events] == ["draft", "token", "token", "final"]
+    assert "".join(e.get("text", "") for e in events) == "Brouillon non vérifié"
+    # The final event carries the verified answer, not the draft.
+    assert events[-1]["answer"] == "Réponse vérifiée [1]"
+    assert TOKEN_SINK.get() is None  # nothing leaks outside the request
+
+    # Same boundary as /query: authentication, equipment access, load shedding.
+    assert client.post("/query/stream", data={"question": "q"}).status_code == 401
+    denied = client.post(
+        "/query/stream", data={"question": "q", "equipment_id": "OTHER-1"}, headers=headers
+    )
+    assert denied.status_code == 403
+    app.state.query_slots = asyncio.Semaphore(0)
+    assert client.post("/query/stream", data={"question": "q"}, headers=headers).status_code == 503
+
+
+def test_api_stream_reports_service_errors_as_events(api_client) -> None:
+    import json
+
+    client, orchestrator = api_client
+    orchestrator.run.side_effect = None
+    orchestrator.run.return_value = {"overloaded": True, "final_response": "busy"}
+    r = client.post(
+        "/query/stream", data={"question": "AL-01 ?"}, headers={"Authorization": "Bearer good"}
+    )
+    events = [json.loads(line) for line in r.text.splitlines()]
+    assert events == [{"type": "error", "status": 503, "detail": "Assistant busy, retry shortly"}]
+
+
 def test_model_mismatch_returns_503_and_degrades_health(api_client) -> None:
     from maintidoc.api.app import app
 
@@ -527,7 +594,11 @@ def test_model_mismatch_returns_503_and_degrades_health(api_client) -> None:
     assert "details" not in body  # no document IDs leaked to anonymous callers
 
     authed = client.get("/health", headers=headers).json()
-    expected = "BAAI/bge-m3|jinaai/jina-clip-v2"
+    cfg = Settings()
+    expected = (
+        f"BAAI/bge-m3@{cfg.text_embedding_revision}|"
+        f"jinaai/jina-clip-v2@{cfg.visual_embedding_revision}"
+    )
     assert authed["details"]["index_models"]["server_embedding_model"] == expected
 
 

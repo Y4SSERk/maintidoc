@@ -36,6 +36,21 @@ os.environ.setdefault("MLFLOW_HTTP_REQUEST_MAX_RETRIES", "0")
 os.environ.setdefault("MLFLOW_HTTP_REQUEST_TIMEOUT", "30")
 
 
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Skip `mlflow` tests when MLflow is not running: it is started on demand only."""
+    mlflow_items = [item for item in items if item.get_closest_marker("mlflow")]
+    if not mlflow_items:
+        return
+    from maintidoc.config import get_settings
+    from maintidoc.experiment.tracking import MLFLOW_START_COMMAND, mlflow_is_running
+
+    if mlflow_is_running(get_settings().mlflow_tracking_uri):
+        return
+    skip = pytest.mark.skip(reason=f"MLflow not running (start it: {MLFLOW_START_COMMAND})")
+    for item in mlflow_items:
+        item.add_marker(skip)
+
+
 @pytest.fixture(scope="session")
 def settings():
     """Provide MaintiDoc Settings loaded from the environment / .env."""

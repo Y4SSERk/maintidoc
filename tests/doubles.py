@@ -105,6 +105,7 @@ class QuotingModel:
         messages: list[dict[str, str]],
         system_prompt: str | None = None,
         timeout: float | None = None,
+        stop: list[str] | None = None,
     ) -> str:
         question = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
         context = f"{system_prompt or ''}\n{question}"

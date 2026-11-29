@@ -42,6 +42,33 @@ class CaseResult:
     reason: str = ""
 
 
+# Quality targets of the built-in dataset (`maintidoc evaluate --check-targets` fails below
+# them). Set from measured runs of the real models (2026-11-29: Recall@5 0.746, nDCG@5 0.587,
+# MRR@10 0.542, exactness 0.92-1.0, citations 1.0) with margin for llama3.2's run-to-run
+# variance. Raise them as the system improves; never lower them to make a change pass.
+QUALITY_TARGETS: dict[str, float] = {
+    "recall_at_5": 0.70,
+    "ndcg_at_5": 0.55,
+    "mrr_at_10": 0.50,
+    "answer_exactness": 0.90,
+    "citation_validity": 0.95,
+    "guard_accuracy": 1.0,
+    "abstention_accuracy": 1.0,
+}
+
+
+def target_failures(
+    summary: dict[str, Any], targets: dict[str, float] = QUALITY_TARGETS
+) -> list[str]:
+    """Metrics below their target (a metric missing from the run counts as a failure)."""
+    failures = []
+    for metric, target in targets.items():
+        value = summary.get(metric)
+        if value is None or value < target:
+            failures.append(f"{metric} {value} < target {target}")
+    return failures
+
+
 @dataclass
 class EvaluationReport:
     dataset: str
@@ -203,8 +230,9 @@ def run_evaluation(
     report = EvaluationReport(
         dataset=dataset.get("name", "custom"),
         models=(
-            f"{settings.text_embedding_model} | {settings.visual_embedding_model} | "
-            f"{settings.reranker_model} | {settings.ollama_model}"
+            f"{settings.text_embedding_model}@{settings.text_embedding_revision[:7]} | "
+            f"{settings.visual_embedding_model}@{settings.visual_embedding_revision[:7]} | "
+            f"{settings.reranker_model}@{settings.reranker_revision[:7]} | {settings.ollama_model}"
         ),
         results=results,
         duration_seconds=time.perf_counter() - start,

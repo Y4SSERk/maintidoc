@@ -32,6 +32,9 @@ dependencies = [
     # are loaded, from the local offline cache.
     "sentence-transformers>=3.4,<4",
     "transformers>=4.57,<5",
+    # CPU-only builds (see [tool.uv.sources]): MaintiDoc runs its models on CPU, and the
+    # default Linux wheels pull ~3-4 GB of unused NVIDIA CUDA libraries into the image.
+    "torch>=2.5,<3",
     "torchvision>=0.20,<1",
     "einops>=0.8,<1",
     "timm>=1.0,<2",
@@ -56,6 +59,15 @@ dev = [
 
 [project.scripts]
 maintidoc = "maintidoc.cli:main"
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu" }]
+torchvision = [{ index = "pytorch-cpu" }]
 
 [build-system]
 requires = ["hatchling"]

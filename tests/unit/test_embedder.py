@@ -16,11 +16,18 @@ def test_factory_returns_shared_service_for_configured_models(
 
     monkeypatch.setattr(embedder_mod, "_check_ram", lambda **_: None)
     embedder_mod._shared_service.cache_clear()
-    settings = MagicMock(text_embedding_model="BAAI/bge-m3", visual_embedding_model="jina/x")
+    settings = MagicMock(
+        text_embedding_model="BAAI/bge-m3",
+        visual_embedding_model="jina/x",
+        text_embedding_revision="abc123",
+        visual_embedding_revision="",
+    )
     try:
         svc = embedder_mod.get_embedding_service(settings)
         assert isinstance(svc, SentenceTransformerEmbeddingService)
-        assert svc.model_id == "BAAI/bge-m3|jina/x"
+        # The pinned commit is part of the identity; an empty pin means "unpinned".
+        assert svc.model_id == "BAAI/bge-m3@abc123|jina/x"
+        assert svc.text_revision == "abc123" and svc.visual_revision is None
         assert embedder_mod.get_embedding_service(settings) is svc  # weights loaded once
     finally:
         embedder_mod._shared_service.cache_clear()
@@ -145,3 +152,61 @@ def test_embedding_service_visual_model_failure_not_silent() -> None:
 
         with pytest.raises(RuntimeError, match="Visual model download failed"):
             svc.embed_text_for_visual(["trigger query"])
+
+
+def _fake_lora_model(tasks_used: list[int]):  # type: ignore[no-untyped-def]
+    """A tiny model with Jina-style task-LoRA parametrizations (adapter re-applied per call)."""
+    import torch
+    from torch import nn
+    from torch.nn.utils import parametrize
+
+    class TaskLora(nn.Module):
+        def __init__(self, out_f: int, in_f: int) -> None:
+            super().__init__()
+            self.delta = nn.Parameter(torch.randn(3, out_f, in_f) * 0.1)
+
+        def lora_forward(self, x, current_task):  # type: ignore[no-untyped-def]
+            return x + self.delta[current_task]
+
+        def forward(self, x):  # type: ignore[no-untyped-def]
+            return x
+
+    class Model(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.a, self.b = nn.Linear(4, 4), nn.Linear(4, 2)
+            for layer in (self.a, self.b):
+                parametrize.register_parametrization(layer, "weight", TaskLora(*layer.weight.shape))
+
+        def _lin(self, layer, x, task):  # type: ignore[no-untyped-def]
+            w = layer.parametrizations.weight[0].lora_forward(layer.weight, current_task=task)
+            return torch.nn.functional.linear(x, w, layer.bias)
+
+        def encode(self, texts, normalize_embeddings=True):  # type: ignore[no-untyped-def]
+            x = torch.ones(len(texts), 4)
+            outs = [self._lin(self.b, self._lin(self.a, x, t), t) for t in tasks_used]
+            return sum(outs).detach().numpy()
+
+    torch.manual_seed(0)
+    return Model()
+
+
+def test_merge_task_lora_keeps_vectors_and_guards_other_tasks() -> None:
+    import numpy as np
+
+    model = _fake_lora_model([1])
+    before = model.encode(["x"])
+    assert embedder_mod.merge_task_lora(model) is True
+    np.testing.assert_allclose(model.encode(["x"]), before, rtol=1e-5, atol=1e-6)
+    # The adapter is applied once; a call for any other task fails loudly instead of lying.
+    with pytest.raises(RuntimeError, match="merged for task 1"):
+        model.a.parametrizations.weight[0].lora_forward(model.a.weight, current_task=2)
+
+
+def test_merge_task_lora_skips_models_using_several_tasks() -> None:
+    import numpy as np
+
+    model = _fake_lora_model([0, 2])
+    before = model.encode(["x"])
+    assert embedder_mod.merge_task_lora(model) is False
+    np.testing.assert_allclose(model.encode(["x"]), before)

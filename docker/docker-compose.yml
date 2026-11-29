@@ -89,8 +89,12 @@ services:
 
   # ---------------------------------------------------------------------------
   # MLflow Tracking Server — backed by dedicated PostgreSQL DB + S3 Artifacts
+  # Opt-in (~1.5 GB RAM), only needed to log or browse experiments (`--mlflow`):
+  #   docker compose --profile experiment up -d mlflow     (stop it again: docker compose stop mlflow)
+  # Its runs are kept in PostgreSQL (mlflow_db) and MinIO while it is stopped.
   # ---------------------------------------------------------------------------
   mlflow:
+    profiles: ["experiment"]
     image: ghcr.io/mlflow/mlflow:v3.18.0-full
     container_name: maintidoc-mlflow
     restart: unless-stopped

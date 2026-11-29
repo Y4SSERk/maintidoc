@@ -72,8 +72,18 @@ class SentenceTransformerRerankerService:
     a fine-tuned checkpoint produced by RerankerFineTuner can be loaded directly.
     """
 
-    def __init__(self, model_name_or_path: str = "BAAI/bge-reranker-v2-m3") -> None:
+    def __init__(
+        self,
+        model_name_or_path: str = "BAAI/bge-reranker-v2-m3",
+        max_length: int = 512,
+        revision: str = "",
+    ) -> None:
         self.model_name_or_path = model_name_or_path
+        # Pinned Hugging Face commit (ignored for a local checkpoint directory).
+        self.revision = revision or None
+        # Tokens per (query, passage) pair. bge-reranker-v2-m3 accepts up to 8192, but CPU cost
+        # grows with length and chunks are capped at 1500 characters (~400-500 tokens).
+        self.max_length = max_length
         self._model: CrossEncoder | None = None
 
     @property
@@ -83,8 +93,14 @@ class SentenceTransformerRerankerService:
             if self._model is None:
                 from sentence_transformers import CrossEncoder
 
-                self._model = CrossEncoder(self.model_name_or_path)
+                self._model = CrossEncoder(
+                    self.model_name_or_path, max_length=self.max_length, revision=self.revision
+                )
             return self._model
+
+    def warm_up(self) -> None:
+        """Load the cross-encoder now instead of on the first query."""
+        _ = self.model
 
     def rerank(
         self,
@@ -175,6 +191,10 @@ class FineTunedRerankerService:
                 self.is_fallback = True
         return self._delegate
 
+    def warm_up(self) -> None:
+        """Load the checkpoint (or the fallback) now instead of on the first query."""
+        self.delegate.warm_up()
+
     def rerank(
         self,
         query: str,
@@ -204,11 +224,11 @@ def get_reranker_service(
     finetuned = Path(cfg.finetuned_reranker_path)
     if (finetuned / "config.json").is_file():
         logger.info("Using fine-tuned reranker from %s", finetuned)
-        return _shared_reranker(str(finetuned))
-    return _shared_reranker(cfg.reranker_model)
+        return _shared_reranker(str(finetuned), "")
+    return _shared_reranker(cfg.reranker_model, cfg.reranker_revision)
 
 
 @lru_cache(maxsize=2)
-def _shared_reranker(model_name: str) -> SentenceTransformerRerankerService:
-    """One loaded cross-encoder per model name per process."""
-    return SentenceTransformerRerankerService(model_name)
+def _shared_reranker(model_name: str, revision: str) -> SentenceTransformerRerankerService:
+    """One loaded cross-encoder per model (and pinned commit) per process."""
+    return SentenceTransformerRerankerService(model_name, revision=revision)

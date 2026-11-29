@@ -67,7 +67,7 @@ and set `TESSDATA_PREFIX` to its `tessdata` folder.
 ```bash
 cp .env.example .env                      # then set the secrets (empty/default ones are refused)
 uv sync --extra dev --extra ui --extra experiment
-docker compose --env-file .env -f docker/docker-compose.yml up -d
+docker compose --env-file .env -f docker/docker-compose.yml up -d   # PostgreSQL, Qdrant, MinIO
 uv run alembic upgrade head
 uv run maintidoc ingest docs/source/Manuel_Maintenance_SAN_Projet_Integrateur.pdf \
     --document-id SAN-MAN-001 --revision 1.1 \
@@ -162,6 +162,17 @@ MRR@10, answer exactness (required keywords), citation validity, guard accuracy,
 and a list of failed cases. The reranker ablation (`experiment/ablation.py`) runs the **real**
 retrieval pipeline for no-reranker / pretrained / fine-tuned conditions. Nothing is simulated: a
 missing fine-tuned checkpoint is reported as skipped.
+
+**MLflow is started on demand** (about 1.5 GB of RAM, not needed to answer questions). Start it
+before using `--mlflow`, and stop it when done; logged runs are kept while it is stopped:
+
+```bash
+docker compose --env-file .env -f docker/docker-compose.yml --profile experiment up -d mlflow
+docker compose --env-file .env -f docker/docker-compose.yml stop mlflow
+```
+
+`--mlflow` checks that it is running before the run starts, and tests marked `mlflow` are skipped
+while it is stopped.
 
 **Reranker adaptation:**
 
