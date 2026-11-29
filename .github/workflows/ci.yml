@@ -2,7 +2,6 @@ name: ci
 
 on:
   push:
-    branches: [main]
   pull_request:
 
 env:
@@ -68,3 +67,35 @@ jobs:
         run: uv sync --frozen --extra dev --extra experiment
       - name: Integration tests (own throwaway DB; MLflow server not provisioned in CI)
         run: uv run pytest tests/integration -q -m "not mlflow"
+
+  security:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0  # scan the whole history for secrets
+      - name: Secret scan (gitleaks, config in .gitleaks.toml)
+        run: |
+          docker run --rm -v "$PWD:/repo" zricethezav/gitleaks:v8.21.2 \
+            git /repo --config /repo/.gitleaks.toml --no-banner --redact
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.14"
+      - name: Dependency vulnerability scan (pip-audit)
+        # Accepted advisories: transformers 4.x / sentence-transformers 3.x are held below 5.x
+        # on purpose (pyproject.toml: 5.x changes Jina CLIP v2's image vectors and breaks the
+        # index). They concern loading untrusted models; MaintiDoc loads only fixed models at
+        # pinned commits (config.py *_revision). Any NEW advisory fails this job. Re-check this
+        # list when upgrading to transformers 5 (with a full re-index and `maintidoc evaluate`).
+        run: |
+          uv export --frozen --no-hashes --all-extras --no-emit-project -o requirements.txt
+          sed -i 's/+cpu//' requirements.txt
+          uvx pip-audit -r requirements.txt --no-deps --disable-pip --progress-spinner off \
+            --ignore-vuln PYSEC-2026-4164 \
+            --ignore-vuln PYSEC-2025-217 \
+            --ignore-vuln PYSEC-2026-2288 \
+            --ignore-vuln PYSEC-2026-2289 \
+            --ignore-vuln PYSEC-2026-2290 \
+            --ignore-vuln PYSEC-2026-3929 \
+            --ignore-vuln PYSEC-2026-4174
