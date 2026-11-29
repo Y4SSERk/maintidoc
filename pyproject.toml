@@ -126,6 +126,7 @@ module = [
     "einops.*",
     "timm.*",
     "torchvision.*",
+    "torch.*",
 ]
 ignore_missing_imports = true
 
