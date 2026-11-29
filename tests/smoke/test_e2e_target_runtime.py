@@ -112,6 +112,8 @@ def test_out_of_domain_question_abstains(target_env: Any) -> None:
     orch, _, _ = target_env
     state = _run(orch, "Quelle est la recette traditionnelle de la pâte à crêpes ?")
     assert state.get("retrieved_evidence", []) == []
+    assert "Preuves insuffisantes" in state["final_response"]
+    assert state["budget_tracker"].current_calls == 0  # the model is never asked
 
 
 def test_photo_query_retrieves_a_figure(target_env: Any) -> None:

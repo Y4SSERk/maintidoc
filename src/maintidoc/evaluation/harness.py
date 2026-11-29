@@ -183,7 +183,9 @@ def run_evaluation(
         elif kind == "abstain":
             hits = retrieval.search_hybrid(query=case["query"], access_groups=groups)
             ok = not hits
-            if not ok and orchestrator is not None:
+            # End to end, the *answer* must abstain: empty retrieval alone does not stop a
+            # model from answering out of its own knowledge.
+            if orchestrator is not None:
                 answer = _norm(
                     orchestrator.run(query=case["query"], access_groups=groups).get(
                         "final_response", ""

@@ -135,6 +135,7 @@ def test_harness_computes_metrics_and_lists_failures() -> None:
             "citation_report": CitationReport(has_citations=True, total_citations=1),
         },
         {"final_response": "rien", "citation_report": None},
+        {"final_response": "Preuves insuffisantes : hors documentation."},  # A1 abstains
     ]
 
     report = run_evaluation(dataset, retrieval=retrieval, orchestrator=orchestrator)

@@ -239,6 +239,16 @@ def test_explicit_abstention_is_not_repaired() -> None:
     assert model.generate.call_count == 1
 
 
+def test_no_evidence_abstains_without_calling_the_model() -> None:
+    orch, model = _orchestrator(["La recette des crêpes : farine, oeufs, lait..."], [True])
+    orch.retrieval.search_hybrid.return_value = []  # type: ignore[attr-defined]
+    state = orch.run(
+        query="Recette de la pâte à crêpes traditionnelle", access_groups=["technicians"]
+    )  # type: ignore[attr-defined]
+    model.generate.assert_not_called()
+    assert state["final_response"].startswith("Preuves insuffisantes")
+
+
 def test_repair_loop_stops_after_one_attempt() -> None:
     orch, model = _orchestrator(["bad", "still bad"], [False, False])
     state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]

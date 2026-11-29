@@ -77,6 +77,13 @@ MODEL_UNAVAILABLE_MESSAGE = (
     "retrouvés restent consultables ci-dessous ; aucune réponse n'a été inventée. Réessayez."
 )
 
+NO_EVIDENCE_MESSAGE = (
+    "Preuves insuffisantes : aucun élément de la documentation de maintenance à laquelle vous "
+    "avez accès ne correspond à cette question. MaintiDoc répond uniquement à partir de cette "
+    "documentation ; précisez un code d'alarme (AL-01), un composant (disque B03, contrôleur A) "
+    "ou un symptôme observé."
+)
+
 CLARIFY_MESSAGE = (
     "Pouvez-vous préciser votre demande ? Indiquez par exemple le code d'alarme (AL-01), "
     "le composant concerné (contrôleur A, disque B03, switch FC-SW01) ou le symptôme observé, "
@@ -347,10 +354,14 @@ class WorkflowOrchestrator:
         remaining = self._remaining(state)
         if remaining <= 1:
             return {"final_response": "Délai de réponse dépassé. Veuillez reformuler ou réessayer."}
-        tracker.increment()
 
         evidence = state.get("retrieved_evidence", [])
         history = state.get("mcp_history", [])
+        if not evidence and not history:
+            # Nothing to ground an answer on: never let the model answer from its own knowledge.
+            return {"final_response": NO_EVIDENCE_MESSAGE, "budget_tracker": tracker}
+        tracker.increment()
+
         query = state.get("query", "")
         evidence_context = self.retrieval.format_context(evidence, state.get("scope"))
 
