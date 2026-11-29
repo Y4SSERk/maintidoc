@@ -11,7 +11,6 @@ from uuid import uuid4
 import pytest
 from streamlit.testing.v1 import AppTest
 
-from maintidoc.config import Profile
 from maintidoc.security.auth import AuthError, Principal
 
 if TYPE_CHECKING:
@@ -34,7 +33,7 @@ def _principal(perms: list[str]) -> Principal:
 
 @contextmanager
 def _app(auth: MagicMock | None = None) -> Iterator[tuple[AppTest, dict[str, MagicMock]]]:
-    settings = MagicMock(maintidoc_profile=Profile.DEV, mlflow_tracking_uri="http://127.0.0.1:1")
+    settings = MagicMock(mlflow_tracking_uri="http://127.0.0.1:1")
     mocks = {
         "auth": auth or MagicMock(),
         "mcp": MagicMock(),

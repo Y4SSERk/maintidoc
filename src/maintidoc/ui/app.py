@@ -12,7 +12,7 @@ import streamlit as st
 from PIL import Image, UnidentifiedImageError
 
 from maintidoc.application import ask, build_services
-from maintidoc.config import Profile, get_settings
+from maintidoc.config import get_settings
 from maintidoc.security.auth import AuthError, Principal
 
 esc = html.escape  # every user/DB-controlled value inside unsafe_allow_html MUST be escaped
@@ -66,8 +66,8 @@ st.set_page_config(
 
 
 @st.cache_resource
-def get_maintidoc_services(profile: Profile = Profile.DEV) -> dict[str, Any]:
-    """Initialize and cache the shared application services, keyed by deployment profile."""
+def get_maintidoc_services() -> dict[str, Any]:
+    """Initialize and cache the shared application services."""
     svc = build_services(get_settings())
     return {
         "app": svc,
@@ -663,9 +663,7 @@ def _render_platform_tab(services: dict[str, Any], principal: Principal, equipme
 
 def main() -> None:
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-    # Pass the active profile so each profile gets its own cached service set.
-    _active_profile = get_settings().maintidoc_profile
-    services = get_maintidoc_services(_active_profile)
+    services = get_maintidoc_services()
     principal: Principal | None = st.session_state.get("principal")
     if principal is None:
         render_login(services)

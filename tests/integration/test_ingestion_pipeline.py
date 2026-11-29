@@ -114,6 +114,7 @@ class TestDocumentIngestionPipeline:
             visual_elements=0,
             vector_count=50,
             minio_assets_verified=0,
+            embedding_model="test-hash-embedder",
             errors=["Simulated integrity check failure: vector count mismatch"],
         )
 

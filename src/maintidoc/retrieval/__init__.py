@@ -12,7 +12,6 @@ from maintidoc.retrieval.citation import (
 )
 from maintidoc.retrieval.fusion import reciprocal_rank_fusion
 from maintidoc.retrieval.reranker import (
-    FastDevRerankerService,
     RerankerService,
     SentenceTransformerRerankerService,
     get_reranker_service,
@@ -23,7 +22,6 @@ __all__ = [
     "CitationReport",
     "CitationVerificationResult",
     "CitationVerifier",
-    "FastDevRerankerService",
     "ParsedCitation",
     "RerankerService",
     "RetrievalService",

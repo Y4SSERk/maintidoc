@@ -181,6 +181,6 @@ class QdrantStorageAdapter:
                 "is_technical_diagram": payload.get("is_technical_diagram"),
                 "image_kind": payload.get("image_kind"),
                 "caption": payload.get("caption"),
-                "embedding_profile": payload.get("embedding_profile"),
+                "embedding_model": payload.get("embedding_model"),
             },
         )

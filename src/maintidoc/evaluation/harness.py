@@ -45,7 +45,7 @@ class CaseResult:
 @dataclass
 class EvaluationReport:
     dataset: str
-    profile: str
+    models: str
     results: list[CaseResult]
     duration_seconds: float
 
@@ -60,7 +60,7 @@ class EvaluationReport:
     def summary(self) -> dict[str, Any]:
         return {
             "dataset": self.dataset,
-            "profile": self.profile,
+            "models": self.models,
             "cases": len(self.results),
             "recall_at_5": self._avg("retrieval", "recall_at_5"),
             "ndcg_at_5": self._avg("retrieval", "ndcg_at_5"),
@@ -202,7 +202,10 @@ def run_evaluation(
 
     report = EvaluationReport(
         dataset=dataset.get("name", "custom"),
-        profile=settings.maintidoc_profile.value,
+        models=(
+            f"{settings.text_embedding_model} | {settings.visual_embedding_model} | "
+            f"{settings.reranker_model} | {settings.ollama_model}"
+        ),
         results=results,
         duration_seconds=time.perf_counter() - start,
     )
@@ -217,8 +220,8 @@ def _log_mlflow(report: EvaluationReport, tracking_uri: str) -> None:
     mlflow.set_tracking_uri(tracking_uri)
     mlflow.set_experiment("maintidoc-evaluation")
     summary = report.summary()
-    with mlflow.start_run(run_name=f"eval-{report.dataset}-{report.profile}"):
-        mlflow.log_params({"dataset": report.dataset, "profile": report.profile})
+    with mlflow.start_run(run_name=f"eval-{report.dataset}"):
+        mlflow.log_params({"dataset": report.dataset, "models": report.models})
         mlflow.log_metrics(
             {
                 k: float(v)

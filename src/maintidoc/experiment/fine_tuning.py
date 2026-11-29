@@ -1,4 +1,4 @@
-"""Cross-encoder fine-tuning pipeline on domain-specific triplets (TARGET profile only).
+"""Cross-encoder fine-tuning pipeline on domain-specific triplets.
 
 Real SentenceTransformers CrossEncoder training; nothing is simulated. On CPU-only hosts,
 `trainable_layers` freezes all but the top encoder layers (plus the classification head),
@@ -14,8 +14,6 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from maintidoc.config import Profile, Settings, get_settings
-
 if TYPE_CHECKING:
     from torch.utils.data import Dataset
 
@@ -29,7 +27,6 @@ class FineTuningResult:
     """Result of a cross-encoder fine-tuning run."""
 
     model_name: str
-    profile: str
     num_train_triplets: int
     num_val_triplets: int
     epochs: int
@@ -43,7 +40,6 @@ class FineTuningResult:
     def to_dict(self) -> dict[str, Any]:
         return {
             "model_name": self.model_name,
-            "profile": self.profile,
             "num_train_triplets": self.num_train_triplets,
             "num_val_triplets": self.num_val_triplets,
             "epochs": self.epochs,
@@ -56,15 +52,13 @@ class FineTuningResult:
         }
 
 
-class TargetFineTuner:
+class RerankerFineTuner:
     """GPU/CPU cross-encoder fine-tuning using SentenceTransformers.
 
     Requires `sentence-transformers` and a compatible PyTorch backend.
     Uses pairwise binary cross-entropy (BinaryCrossEntropyLoss via SentenceTransformers
     CrossEncoder.fit) with per-epoch validation via CERerankingEvaluator.
     """
-
-    profile_name: str = "target"
 
     def __init__(
         self,
@@ -111,7 +105,7 @@ class TargetFineTuner:
         torch.manual_seed(self.seed)
 
         logger.info(
-            "TargetFineTuner: model=%s device=%s epochs=%d lr=%g batch=%d",
+            "RerankerFineTuner: model=%s device=%s epochs=%d lr=%g batch=%d",
             self.model_name,
             self.device,
             epochs,
@@ -194,8 +188,6 @@ class TargetFineTuner:
         meta_path = output_path / "training_metadata.json"
         meta: dict[str, Any] = {
             "base_model": self.model_name,
-            "profile": "target",
-            "simulated": False,
             "seed": self.seed,
             "device": self.device,
             "epochs": epochs,
@@ -219,7 +211,6 @@ class TargetFineTuner:
 
         return FineTuningResult(
             model_name=self.model_name,
-            profile="target",
             num_train_triplets=len(dataset.train),
             num_val_triplets=len(dataset.val),
             epochs=epochs,
@@ -256,30 +247,3 @@ def _detect_device() -> str:
         return "cuda" if torch.cuda.is_available() else "cpu"
     except ImportError:
         return "cpu"
-
-
-def get_fine_tuner(
-    settings: Settings | None = None,
-    output_dir: str = "models/reranker-finetuned",
-    seed: int = 42,
-    device: str | None = None,
-    trainable_layers: int | None = None,
-) -> TargetFineTuner:
-    """Return the real cross-encoder fine-tuner.
-
-    There is deliberately no simulated fine-tuner: fake loss curves and placeholder
-    checkpoints would contaminate experiment results and the target checkpoint directory.
-    """
-    cfg = settings or get_settings()
-    if cfg.maintidoc_profile == Profile.DEV:
-        raise RuntimeError(
-            "Reranker fine-tuning requires the TARGET profile (real model weights). "
-            "Set MAINTIDOC_PROFILE=target."
-        )
-    return TargetFineTuner(
-        model_name=cfg.reranker_model,
-        output_dir=output_dir,
-        seed=seed,
-        device=device,
-        trainable_layers=trainable_layers,
-    )

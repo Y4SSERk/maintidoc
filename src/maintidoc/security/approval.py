@@ -141,19 +141,3 @@ class ApprovalManager:
             {"id": approval_id},
         )
         return res.rowcount == 1
-
-    def verify_and_consume_approval(
-        self,
-        approval_id: UUID,
-        token: str,
-        user_id: UUID,
-        equipment_id: str,
-        action: str,
-        title: str,
-        description: str,
-    ) -> bool:
-        """Standalone verify+consume (own transaction)."""
-        with self.engine.begin() as conn:
-            return self.consume_in_transaction(
-                conn, approval_id, token, user_id, equipment_id, action, title, description
-            )

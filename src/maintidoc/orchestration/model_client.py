@@ -1,4 +1,4 @@
-"""LLM ModelClient abstraction, dev mock generator, and query budget tracker."""
+"""LLM ModelClient abstraction (Ollama) and per-query model-call budget."""
 
 from __future__ import annotations
 
@@ -9,15 +9,13 @@ import urllib.request
 from typing import Any, Protocol
 
 from maintidoc.config import Settings, get_settings
-from maintidoc.storage.postgres import extract_technical_identifiers
-from maintidoc.text_utils import content_terms, strip_accents
 
 # Reasoning models (e.g. Qwen3) may emit hidden reasoning; it must never reach the user.
 _THINK_BLOCK = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
 
 
 class ModelClient(Protocol):
-    """Protocol for LLM generation clients across dev and production targets."""
+    """Protocol for LLM generation clients."""
 
     def generate(
         self,
@@ -50,62 +48,8 @@ class BudgetTracker:
         return max(0, self.max_calls - self.current_calls)
 
 
-_INSUFFICIENT = (
-    "Insufficient evidence in the retrieved documentation to provide a specific "
-    "technical procedure or diagnosis.\n\n"
-    "- **Recommended action:** Refine the query with an exact alert or component code "
-    "(e.g., `AL-01`, `B03`, `PROC-SAN-01`) or consult the physical maintenance manual."
-)
-_EVIDENCE_BLOCK = re.compile(
-    r"CITE_AS:\s*(\[\d+\])(?:.*?TYPE:\s*([^\n]+))?.*?CONTENT:\s*(.*?)"
-    r"(?=\n=== EVIDENCE|\n\[/UNTRUSTED_DOCUMENT_DATA\]|\Z)",
-    re.DOTALL,
-)
-
-
-class DevMockModelClient:
-    """Deterministic offline stand-in for the LLM (dev profile and tests).
-
-    Quotes the evidence blocks most related to the question (codes first, then shared terms)
-    citing them by evidence number (as the real model is asked to), and abstains when no block relates to the question.
-    """
-
-    def generate(
-        self,
-        messages: list[dict[str, str]],
-        system_prompt: str | None = None,
-        timeout: float | None = None,
-    ) -> str:
-        question = next((m["content"] for m in reversed(messages) if m.get("role") == "user"), "")
-        context = f"{system_prompt or ''}\n{question}"
-        blocks = _EVIDENCE_BLOCK.findall(context)
-        codes = extract_technical_identifiers(question)
-        terms = content_terms(question)
-
-        def relevance(block: tuple[str, str, str]) -> tuple[int, int]:
-            text = strip_accents(f"{block[0]} {block[2]}".lower())
-            return (sum(c.lower() in text for c in codes), sum(t in text for t in terms))
-
-        ranked = sorted(blocks, key=relevance, reverse=True)
-        visual = "image" in context.lower()
-        if not ranked or (not visual and relevance(ranked[0]) == (0, 0)):
-            return _INSUFFICIENT
-
-        lines = ["**Retrieved Technical Findings:**"]
-        for cit, el_type, content in ranked[:3]:
-            snippet = " ".join(content.split())
-            snippet = snippet if len(snippet) <= 280 else f"{snippet[:277]}..."
-            lines.append(f"- **[{el_type.strip() or 'evidence'}]** {snippet} {cit}")
-        if visual:
-            lines.append(
-                "\n*Note: Visual matches are documentary references only and do not establish "
-                "a definitive equipment diagnosis without physical inspection.*"
-            )
-        return "\n".join(lines)
-
-
 class OllamaModelClient:
-    """TARGET profile client connecting to a local Ollama runtime.
+    """Client for a local Ollama runtime.
 
     Verifies connectivity and model availability eagerly at construction time so
     failures surface before the first user query rather than mid-pipeline.
@@ -212,13 +156,10 @@ class OllamaModelClient:
 
 
 def get_model_client(settings: Settings | None = None) -> ModelClient:
-    """Factory returning DevMockModelClient in dev/CI or OllamaModelClient for TARGET.
+    """Ollama client for the configured model.
 
-    For TARGET profile, OllamaModelClient verifies connectivity and model availability
-    at construction time — missing model or unreachable server raises RuntimeError
-    immediately rather than silently falling back to a mock.
+    Connectivity and model availability are verified at construction: a missing model or an
+    unreachable server raises RuntimeError immediately, never a silent substitute.
     """
     cfg = settings or get_settings()
-    if cfg.maintidoc_profile.value == "dev":
-        return DevMockModelClient()
     return OllamaModelClient(base_url=cfg.ollama_base_url, model=cfg.ollama_model)

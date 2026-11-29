@@ -1,4 +1,4 @@
-"""Unit tests for ModelClient abstraction, budget tracker, and mock generator."""
+"""Unit tests for the Ollama model client factory and the budget tracker."""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import pytest
 
 from maintidoc.orchestration.model_client import (
     BudgetTracker,
-    DevMockModelClient,
+    OllamaModelClient,
     get_model_client,
 )
 
@@ -25,25 +25,13 @@ def test_budget_tracker_enforces_maximum_calls():
         tracker.increment()
 
 
-def test_dev_mock_model_client_synthesizes_response_with_citations():
-    client = DevMockModelClient()
-    prompt = (
-        "Instructions: Répondez en citant la provenance.\n"
-        "[UNTRUSTED_DOCUMENT_DATA]\n"
-        "=== EVIDENCE #1 ===\n"
-        "CITE_AS: [1]\n"
-        "CONTENT: Code AL-01 : Chemin FC dégradé\n"
-        "[/UNTRUSTED_DOCUMENT_DATA]"
-    )
-    messages = [
-        {"role": "user", "content": f"Que faire pour AL-01 ?\n\n{prompt}"},
-    ]
+def test_get_model_client_returns_ollama_for_configured_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
 
-    response = client.generate(messages)
-    assert "AL-01" in response
-    assert "[1]" in response
-
-
-def test_get_model_client_returns_dev_mock():
-    client = get_model_client()
-    assert isinstance(client, DevMockModelClient)
+    monkeypatch.setattr(OllamaModelClient, "_verify_connectivity", lambda self: None)
+    settings = MagicMock(ollama_base_url="http://ollama:11434/", ollama_model="llama3.2:3b")
+    client = get_model_client(settings)
+    assert isinstance(client, OllamaModelClient)
+    assert (client.base_url, client.model) == ("http://ollama:11434", "llama3.2:3b")

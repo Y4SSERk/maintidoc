@@ -166,13 +166,21 @@ class TicketCreate(TicketProposal):
 # ------------------------------------------------------------------------------ endpoints
 
 
-def _index_profile_mismatches(svc: Services) -> list[str]:
-    """Active revisions whose embedding profile differs from this server's profile."""
-    expected = svc.settings.maintidoc_profile.value
+def _expected_embedding_model(svc: Services) -> str:
+    from maintidoc.ingestion.embedder import embedding_model_id
+
+    return embedding_model_id(
+        svc.settings.text_embedding_model, svc.settings.visual_embedding_model
+    )
+
+
+def _index_model_mismatches(svc: Services) -> list[str]:
+    """Active revisions embedded by other models than the ones this server is configured with."""
+    expected = _expected_embedding_model(svc)
     return [
-        f"{info['document_id']} rev {info['revision']} ({info['embedding_profile']})"
+        f"{info['document_id']} rev {info['revision']} ({info.get('embedding_model')})"
         for info in svc.postgres.get_active_revisions().values()
-        if (info.get("embedding_profile") or "dev") != expected
+        if info.get("embedding_model") != expected
     ]
 
 
@@ -219,11 +227,11 @@ def health(
         except Exception:
             checks[name] = False
     if checks["postgres"]:
-        mismatched = _index_profile_mismatches(svc)
-        checks["index_profile"] = not mismatched
+        mismatched = _index_model_mismatches(svc)
+        checks["index_models"] = not mismatched
         if mismatched:
-            details["index_profile"] = {
-                "server_profile": svc.settings.maintidoc_profile.value,
+            details["index_models"] = {
+                "server_embedding_model": _expected_embedding_model(svc),
                 "mismatched_revisions": mismatched,
             }
     healthy = all(checks.values())

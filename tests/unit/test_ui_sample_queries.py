@@ -7,7 +7,6 @@ from unittest.mock import MagicMock, patch
 
 from streamlit.testing.v1 import AppTest
 
-from maintidoc.config import Profile
 from maintidoc.ui.app import DEFAULT_SAMPLE_QUERY, SAMPLE_QUERIES
 
 APP_PATH = Path(__file__).resolve().parents[2] / "src" / "maintidoc" / "ui" / "app.py"
@@ -25,16 +24,8 @@ def _build_mock_orchestrator() -> MagicMock:
 
 
 def _build_mock_settings() -> MagicMock:
-    """Build a mock Settings object whose profile is DEV.
-
-    Setting profile to Profile.DEV ensures that:
-    - get_embedding_service() returns FastDevEmbeddingService (no model loading)
-    - get_model_client() returns DevMockModelClient (no Ollama connectivity check)
-    Without this, mock_settings.maintidoc_profile.value returns a MagicMock which
-    != "dev", triggering real BGE-M3 / Ollama initialisation and hanging the test.
-    """
+    """Mock Settings; the model services are the test doubles injected by tests/conftest.py."""
     mock_settings = MagicMock()
-    mock_settings.maintidoc_profile = Profile.DEV
     mock_settings.mlflow_tracking_uri = "http://localhost:5000"
     return mock_settings
 
@@ -67,7 +58,6 @@ def test_sample_query_buttons_replace_input_and_remain_editable() -> None:
     # Patch at the *source* module paths: AppTest executes app.py via exec() in a fresh
     # __main__ namespace, so the script re-imports names from their origin modules.
     # Patching the origin module attributes ensures the script sees the mocks.
-    # mock_settings.maintidoc_profile = Profile.DEV prevents BGE-M3 / Ollama init.
     with (
         patch("maintidoc.config.get_settings", return_value=mock_settings),
         patch("maintidoc.storage.postgres.PostgresStorageAdapter", return_value=mock_postgres),

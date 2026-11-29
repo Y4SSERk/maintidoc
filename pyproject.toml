@@ -7,7 +7,8 @@ license = { text = "MIT" }
 authors = [{ name = "Yassine" }]
 readme = "README.md"
 
-# Core runtime: API, workflow, storage clients, PDF extraction. Heavy ML/UI stacks are extras.
+# Runtime: API, workflow, storage clients, PDF extraction and the model stack (BGE-M3, Jina CLIP
+# v2, BGE reranker). The web UI and MLflow experiment tracking are extras.
 dependencies = [
     "fastapi>=0.115,<1",
     "uvicorn[standard]>=0.32,<1",
@@ -24,12 +25,6 @@ dependencies = [
     "numpy>=2,<3",
     "pydantic>=2.9,<3",
     "pydantic-settings>=2.6,<3",
-]
-
-[project.optional-dependencies]
-# TARGET profile models (BGE-M3, Jina CLIP v2, BGE reranker). Jina CLIP's remote code needs
-# einops/timm/torchvision.
-ml = [
     # Held below 5.x on purpose: under transformers 5 / sentence-transformers 5, Jina CLIP v2's
     # remote code yields different image vectors (cosine ~0.29 vs the indexed ones), silently
     # breaking visual search for existing indexes. Upgrade only together with a full re-index
@@ -42,6 +37,8 @@ ml = [
     "timm>=1.0,<2",
     "psutil>=5.9,<7",
 ]
+
+[project.optional-dependencies]
 ui = ["streamlit>=1.38,<2"]
 experiment = [
     "mlflow>=2.17,<4",

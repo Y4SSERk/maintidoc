@@ -1,16 +1,15 @@
-# MaintiDoc API image (core dependencies only: dev profile / external Ollama).
-# For the TARGET profile with local models, build with: --build-arg EXTRAS="--extra ml"
+# MaintiDoc API image: API, workflow and the model stack (models download on first use into the
+# hf-cache volume, see docker-compose.yml); Ollama runs outside the container.
 # Base images pinned by digest (reproducible builds); bump deliberately.
 FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604 AS build
 COPY --from=ghcr.io/astral-sh/uv:0.9@sha256:538e0b39736e7feae937a65983e49d2ab75e1559d35041f9878b7b7e51de91e4 /uv /usr/local/bin/uv
 ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 WORKDIR /app
-ARG EXTRAS=""
 COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-dev --no-install-project ${EXTRAS}
+RUN uv sync --frozen --no-dev --no-install-project
 COPY src ./src
 COPY alembic.ini ./
-RUN uv sync --frozen --no-dev ${EXTRAS}
+RUN uv sync --frozen --no-dev
 
 FROM python:3.14-slim@sha256:f57c4c23b985d95deea5bc5249e2f9c8a512b4cc9d5d3fd31900cbd2f5f0a604
 # Tesseract OCR (French + English) for scanned manual pages, used through PyMuPDF.

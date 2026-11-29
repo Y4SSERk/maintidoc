@@ -6,7 +6,6 @@ from maintidoc.orchestration.graph import AssistantState, WorkflowOrchestrator
 from maintidoc.orchestration.guards import GuardResult, check_deterministic_safety_guards
 from maintidoc.orchestration.model_client import (
     BudgetTracker,
-    DevMockModelClient,
     ModelClient,
     OllamaModelClient,
     get_model_client,
@@ -15,7 +14,6 @@ from maintidoc.orchestration.model_client import (
 __all__ = [
     "AssistantState",
     "BudgetTracker",
-    "DevMockModelClient",
     "GuardResult",
     "ModelClient",
     "OllamaModelClient",

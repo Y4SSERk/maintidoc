@@ -2,25 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
 
-from maintidoc.config import Profile, Settings
+from maintidoc.config import Settings
 from maintidoc.domain.models import ElementType, ExtractedChunk, MatchType, RetrievedElement
 from maintidoc.ingestion.chunker import DocumentChunker
 from maintidoc.ingestion.extractor import ensure_unique_element_ids
 from maintidoc.retrieval.citation import CitationVerifier, format_untrusted_context
 from maintidoc.security.auth import Principal, hash_password, verify_password
-
-# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
-requires_ml = pytest.mark.skipif(
-    importlib.util.find_spec("sentence_transformers") is None
-    or importlib.util.find_spec("torch") is None,
-    reason="needs the `ml` extra (sentence-transformers, torch)",
-)
 
 pytestmark = pytest.mark.unit
 
@@ -28,14 +20,21 @@ pytestmark = pytest.mark.unit
 # ------------------------------------------------------------------ config
 
 
-def test_target_profile_rejects_default_secrets() -> None:
-    with pytest.raises(ValueError, match="refuses default/weak secrets"):
-        Settings(maintidoc_profile=Profile.TARGET, _env_file=None)  # type: ignore[call-arg]
+def test_default_secrets_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("POSTGRES_PASSWORD", "QDRANT_API_KEY", "MINIO_SECRET_KEY", "APPROVAL_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ValueError, match="refuses missing, default or weak secrets"):
+        Settings(  # type: ignore[call-arg]
+            postgres_password="changeme_pg",
+            minio_secret_key="changeme_minio",
+            qdrant_api_key="changeme_qdrant",
+            approval_secret_key="changeme_approval_key",
+            _env_file=None,
+        )
 
 
-def test_target_profile_accepts_strong_secrets() -> None:
+def test_strong_secrets_are_accepted_and_hidden() -> None:
     s = Settings(
-        maintidoc_profile=Profile.TARGET,
         postgres_password="pg-strong-password",
         minio_secret_key="minio-strong-password",
         qdrant_api_key="qdrant-strong-key",
@@ -201,7 +200,7 @@ def _orchestrator(model_answers: list[str], report_valid: list[bool]) -> tuple[o
     model = MagicMock()
     model.generate.side_effect = model_answers
     orch = WorkflowOrchestrator(
-        settings=Settings(maintidoc_profile=Profile.DEV, max_model_calls=3),
+        settings=Settings(max_model_calls=3),
         retrieval_service=retrieval,
         mcp_service=MagicMock(),
         approval_manager=MagicMock(),
@@ -311,7 +310,7 @@ def api_client():
     services.auth = auth
     services.orchestrator = orchestrator
     services.postgres = MagicMock()
-    services.settings = Settings(maintidoc_profile=Profile.DEV)
+    services.settings = Settings()
     app.state.services = services
     with TestClient(app) as client:
         yield client, orchestrator
@@ -362,7 +361,6 @@ def test_model_failure_degrades_gracefully() -> None:
     assert state.get("citation_report") is None
 
 
-@requires_ml
 def test_concurrent_first_use_loads_model_once() -> None:
     import threading
     import time
@@ -457,7 +455,7 @@ def test_workflow_sheds_request_when_models_stay_busy() -> None:
     retrieval = MagicMock()
     retrieval.search_hybrid.side_effect = search_needing_model
     orch = WorkflowOrchestrator(
-        settings=Settings(maintidoc_profile=Profile.DEV, query_timeout_seconds=1),
+        settings=Settings(query_timeout_seconds=1),
         retrieval_service=retrieval,
         mcp_service=MagicMock(),
         approval_manager=MagicMock(),
@@ -502,14 +500,14 @@ def test_api_sheds_load_with_503(api_client) -> None:
     assert r.status_code == 503
 
 
-def test_profile_mismatch_returns_503_and_degrades_health(api_client) -> None:
+def test_model_mismatch_returns_503_and_degrades_health(api_client) -> None:
     from maintidoc.api.app import app
 
     client, orchestrator = api_client
     headers = {"Authorization": "Bearer good"}
     orchestrator.run.return_value = {
         "misconfigured": True,
-        "error_detail": "index built with profile 'target'",
+        "error_detail": "index embedded by other models",
         "final_response": "mal configuré",
     }
     r = client.post("/query", data={"question": "Que signifie AL-01 ?"}, headers=headers)
@@ -520,24 +518,25 @@ def test_profile_mismatch_returns_503_and_degrades_health(api_client) -> None:
     svc.qdrant = MagicMock()
     svc.minio = MagicMock()
     svc.postgres.get_active_revisions.return_value = {
-        uuid4(): {"document_id": "DOC", "revision": "1", "embedding_profile": "target"}
+        uuid4(): {"document_id": "DOC", "revision": "1", "embedding_model": "other|models"}
     }
     anonymous = client.get("/health")
     assert anonymous.status_code == 503  # load balancers / Docker healthchecks see "unhealthy"
     body = anonymous.json()
-    assert body["status"] == "degraded" and body["checks"]["index_profile"] is False
+    assert body["status"] == "degraded" and body["checks"]["index_models"] is False
     assert "details" not in body  # no document IDs leaked to anonymous callers
 
     authed = client.get("/health", headers=headers).json()
-    assert authed["details"]["index_profile"]["server_profile"] == "dev"
+    expected = "BAAI/bge-m3|jinaai/jina-clip-v2"
+    assert authed["details"]["index_models"]["server_embedding_model"] == expected
 
 
-def test_workflow_reports_profile_mismatch_instead_of_crashing() -> None:
-    from maintidoc.domain.models import EmbeddingProfileMismatchError
+def test_workflow_reports_model_mismatch_instead_of_crashing() -> None:
+    from maintidoc.domain.models import EmbeddingModelMismatchError
     from maintidoc.orchestration.graph import MISCONFIGURED_MESSAGE
 
     orch, model = _orchestrator(["unused"], [True])
-    orch.retrieval.resolve_scope.side_effect = EmbeddingProfileMismatchError("profile 'target'")  # type: ignore[attr-defined]
+    orch.retrieval.resolve_scope.side_effect = EmbeddingModelMismatchError("other models")  # type: ignore[attr-defined]
     state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
     assert state["misconfigured"] is True
     assert state["final_response"] == MISCONFIGURED_MESSAGE
@@ -550,7 +549,7 @@ def test_metrics_require_token_or_loopback(api_client) -> None:
     client, _ = api_client
     # TestClient's client host is "testclient": not loopback, no token configured -> 403
     assert client.get("/metrics").status_code == 403
-    app.state.services.settings = Settings(maintidoc_profile=Profile.DEV, metrics_token="m-token")
+    app.state.services.settings = Settings(metrics_token="m-token")
     assert client.get("/metrics").status_code == 401
     assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
     ok = client.get("/metrics", headers={"Authorization": "Bearer m-token"})

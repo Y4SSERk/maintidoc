@@ -1,4 +1,4 @@
-"""Hybrid retrieval: PostgreSQL authority, profile isolation, parallel channels, revalidation.
+"""Hybrid retrieval: PostgreSQL authority, model-identity check, parallel channels, revalidation.
 
 Per query, the set of active revisions visible to the caller is resolved ONCE from
 PostgreSQL (`RetrievalScope`); every channel searches exactly that scope, so a concurrent
@@ -12,8 +12,8 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from maintidoc.config import Profile, Settings, get_settings
-from maintidoc.domain.models import EmbeddingProfileMismatchError, RetrievedElement
+from maintidoc.config import Settings, get_settings
+from maintidoc.domain.models import EmbeddingModelMismatchError, RetrievedElement
 from maintidoc.ingestion.embedder import EmbeddingService, get_embedding_service
 from maintidoc.retrieval.citation import (
     CitationReport,
@@ -50,7 +50,7 @@ class RetrievalScope:
 
 
 class RetrievalService:
-    """Coordinates hybrid retrieval queries, profile isolation, and evidence revalidation."""
+    """Coordinates hybrid retrieval queries, model-identity checks, and evidence revalidation."""
 
     def __init__(
         self,
@@ -62,11 +62,10 @@ class RetrievalService:
         citation_verifier: CitationVerifier | None = None,
     ) -> None:
         self.settings = settings or get_settings()
-        is_dev = self.settings.maintidoc_profile == Profile.DEV
         self.postgres = postgres or PostgresStorageAdapter(self.settings)
         self.qdrant = qdrant or QdrantStorageAdapter(self.settings)
-        self.embedder = embedder or get_embedding_service(prefer_dev=is_dev)
-        self.reranker = reranker or get_reranker_service(settings=self.settings, prefer_dev=is_dev)
+        self.embedder = embedder or get_embedding_service(self.settings)
+        self.reranker = reranker or get_reranker_service(settings=self.settings)
         self.citation_verifier = citation_verifier or CitationVerifier(postgres=self.postgres)
 
     # ------------------------------------------------------------------ scope
@@ -75,23 +74,23 @@ class RetrievalService:
         self,
         access_groups: list[str] | None = None,
         document_ids: list[str] | None = None,
-        check_profile: bool = True,
+        check_models: bool = True,
     ) -> RetrievalScope:
         """Resolve the active revisions readable by `access_groups` in a single query.
 
-        Raises EmbeddingProfileMismatchError if a revision was ingested with another
-        embedding profile than the query embedder (vectors would be incomparable).
+        Raises EmbeddingModelMismatchError if a revision was embedded by other models than the
+        query embedder (vectors would be incomparable).
         """
         revs = self.postgres.get_active_revisions(document_ids, access_groups)
-        if check_profile:
-            current = getattr(self.embedder, "profile_name", "dev")
+        if check_models:
+            current = self.embedder.model_id
             for rev_id, info in revs.items():
-                ingested = info.get("embedding_profile") or "dev"
+                ingested = info.get("embedding_model")
                 if ingested != current:
-                    raise EmbeddingProfileMismatchError(
-                        f"Embedding profile mismatch: query embedder profile '{current}' does not "
-                        f"match revision {rev_id} ({info['document_id']}) ingestion profile "
-                        f"'{ingested}'."
+                    raise EmbeddingModelMismatchError(
+                        f"Embedding model mismatch: the query embedder ({current}) did not embed "
+                        f"revision {rev_id} ({info['document_id']}, embedded by {ingested}). "
+                        "Re-ingest it with the configured models."
                     )
         return RetrievalScope(
             revision_ids=list(revs),

@@ -24,7 +24,7 @@ from langgraph.graph import END, StateGraph
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import (
-    EmbeddingProfileMismatchError,
+    EmbeddingModelMismatchError,
     RetrievedElement,
 )
 from maintidoc.inference import QUERY_DEADLINE, ModelBusyError
@@ -63,8 +63,8 @@ MAX_RETRIEVAL_ATTEMPTS = 2
 MAX_CITATION_REPAIRS = 1
 
 MISCONFIGURED_MESSAGE = (
-    "MaintiDoc est mal configuré : l'index documentaire a été construit avec un autre profil "
-    "d'embeddings que celui du serveur. Contactez l'administrateur (voir /health)."
+    "MaintiDoc est mal configuré : l'index documentaire a été construit avec d'autres modèles "
+    "d'embeddings que ceux du serveur. Contactez l'administrateur (voir /health)."
 )
 
 OVERLOADED_MESSAGE = (
@@ -349,7 +349,7 @@ class WorkflowOrchestrator:
     def _generation_node(self, state: AssistantState) -> dict[str, Any]:
         """Assemble untrusted context, call the model (budgeted, deadline-bound)."""
         tracker = state.get("budget_tracker") or BudgetTracker(
-            max_calls=self.settings.effective_max_model_calls
+            max_calls=self.settings.max_model_calls
         )
         remaining = self._remaining(state)
         if remaining <= 1:
@@ -510,8 +510,8 @@ class WorkflowOrchestrator:
             "document_ids": document_ids,
             "retrieval_attempts": 0,
             "citation_repairs": 0,
-            "deadline": time.monotonic() + self.settings.effective_query_timeout,
-            "budget_tracker": BudgetTracker(max_calls=self.settings.effective_max_model_calls),
+            "deadline": time.monotonic() + self.settings.query_timeout_seconds,
+            "budget_tracker": BudgetTracker(max_calls=self.settings.max_model_calls),
         }
         if user_id is not None:
             initial_state["user_id"] = user_id
@@ -522,9 +522,9 @@ class WorkflowOrchestrator:
             # Models stayed busy until this request's deadline: fail fast, never hang.
             logger.warning("Models busy until deadline; request shed")
             return {**initial_state, "overloaded": True, "final_response": OVERLOADED_MESSAGE}
-        except EmbeddingProfileMismatchError as exc:
-            # Deployment error (index built with another embedding profile): refuse clearly.
-            logger.error("Embedding profile mismatch: %s", exc)
+        except EmbeddingModelMismatchError as exc:
+            # Deployment error (index embedded by other models): refuse clearly.
+            logger.error("Embedding model mismatch: %s", exc)
             return {
                 **initial_state,
                 "misconfigured": True,

@@ -7,10 +7,8 @@ from uuid import UUID, uuid4
 
 from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.orchestration.graph import WorkflowOrchestrator
-from maintidoc.orchestration.model_client import DevMockModelClient
 from maintidoc.retrieval.citation import CitationVerifier
 from maintidoc.retrieval.fusion import reciprocal_rank_fusion
-from maintidoc.retrieval.reranker import FastDevRerankerService
 from maintidoc.ui.app import load_visual_asset_bytes
 
 
@@ -71,29 +69,6 @@ def test_rrf_deduplicates_identical_hashes_and_drops_empty_noise() -> None:
     assert [el.element_id for el in fused] == ["P02-TXT-01"]
 
 
-def test_fast_dev_reranker_ranks_relevant_technical_passage_above_stopword_noise() -> None:
-    """Stopword filtering and normalized RRF scores rank relevant technical content first."""
-    noise = _make_el(
-        "P01-NOISE",
-        "What are the steps for this and that in the manual",
-        score=0.02,
-    )
-    relevant = _make_el(
-        "P05-TAB01-R01",
-        "Alert AL-01 indicates Fibre Channel link degradation on port FC-SW01.",
-        score=0.03,
-        element_type=ElementType.TABLE_ROW,
-        page_number=5,
-    )
-    reranker = FastDevRerankerService()
-    ranked = reranker.rerank(
-        query="What are the steps for AL-01?",
-        candidates=[noise, relevant],
-        top_k=2,
-    )
-    assert ranked[0].element_id == "P05-TAB01-R01"
-
-
 def test_retrieval_node_requests_five_excerpts_for_completeness() -> None:
     """WorkflowOrchestrator._retrieval_node requests top_k_rerank=5 for excerpt completeness."""
     retrieval = MagicMock()
@@ -106,36 +81,6 @@ def test_retrieval_node_requests_five_excerpts_for_completeness() -> None:
     )
     orch._retrieval_node({"query": "AL-01", "access_groups": ["technicians"]})
     assert retrieval.search_hybrid.call_args.kwargs["top_k_rerank"] == 5
-
-
-def test_dev_mock_model_client_insufficient_evidence_and_grounded_response() -> None:
-    """DevMockModelClient never invents procedures when evidence is missing and grounds in evidence."""
-    client = DevMockModelClient()
-
-    no_ev_resp = client.generate(
-        messages=[{"role": "user", "content": "How to replace flux capacitor?"}],
-        system_prompt="[UNTRUSTED_DOCUMENT_DATA]\nNo evidence retrieved.\n[/UNTRUSTED_DOCUMENT_DATA]",
-    )
-    assert "Insufficient evidence" in no_ev_resp
-    assert "Fibre Channel" not in no_ev_resp
-
-    grounded_resp = client.generate(
-        messages=[{"role": "user", "content": "What is AL-02?"}],
-        system_prompt=(
-            "[UNTRUSTED_DOCUMENT_DATA]\n"
-            "=== EVIDENCE #1 ===\n"
-            "CITE_AS: [1]\n"
-            "ELEMENT_ID: P06-TAB01-R02\n"
-            "DOCUMENT: SAN-MAN-001 (Revision 1.1)\n"
-            "PAGE: 6\n"
-            "TYPE: table_row\n"
-            "CONTENT:\n"
-            "Code AL-02: Redundant PSU-B fan speed threshold exceeded.\n"
-            "[/UNTRUSTED_DOCUMENT_DATA]"
-        ),
-    )
-    assert "PSU-B fan speed threshold exceeded" in grounded_resp
-    assert "[1]" in grounded_resp
 
 
 def test_citation_verifier_distinguishes_no_citations_vs_verified_vs_ungrounded() -> None:

@@ -90,7 +90,7 @@ def ensure_postgres_db() -> None:
     host = os.environ.get("POSTGRES_HOST", "postgres")
     port = int(os.environ.get("POSTGRES_PORT", "5432"))
     user = os.environ.get("POSTGRES_USER", "maintidoc")
-    password = os.environ.get("POSTGRES_PASSWORD", "changeme_pg")
+    password = os.environ["POSTGRES_PASSWORD"]
     default_db = os.environ.get("POSTGRES_DB", "maintidoc")
     target_db = os.environ.get("MLFLOW_DB", "mlflow_db")
 
@@ -144,7 +144,7 @@ def ensure_s3_bucket() -> None:
     """Ensure the MLflow artifacts bucket exists in S3 (MinIO/Silo)."""
     endpoint = os.environ.get("MINIO_ENDPOINT", "http://minio:9000")
     access_key = os.environ.get("AWS_ACCESS_KEY_ID", "maintidoc")
-    secret_key = os.environ.get("AWS_SECRET_ACCESS_KEY", "changeme_minio")
+    secret_key = os.environ["AWS_SECRET_ACCESS_KEY"]
     bucket = os.environ.get("MLFLOW_ARTIFACTS_BUCKET", "mlflow-artifacts")
 
     print(f"[MLflow Init] Checking S3 artifacts bucket '{bucket}' on {endpoint}...", flush=True)
@@ -184,7 +184,7 @@ def start_mlflow_server() -> None:
     host = os.environ.get("POSTGRES_HOST", "postgres")
     port = int(os.environ.get("POSTGRES_PORT", "5432"))
     user = os.environ.get("POSTGRES_USER", "maintidoc")
-    password = os.environ.get("POSTGRES_PASSWORD", "changeme_pg")
+    password = os.environ["POSTGRES_PASSWORD"]
     target_db = os.environ.get("MLFLOW_DB", "mlflow_db")
     bucket = os.environ.get("MLFLOW_ARTIFACTS_BUCKET", "mlflow-artifacts")
 

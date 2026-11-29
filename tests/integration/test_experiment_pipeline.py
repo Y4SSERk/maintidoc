@@ -13,6 +13,7 @@ from maintidoc.experiment.triplet_generator import (
     TripletGenerator,
     _page_to_split,
 )
+from tests.doubles import LexicalReranker
 
 pytestmark = pytest.mark.integration
 
@@ -85,7 +86,7 @@ class TestM4TripletFromCorpus:
                 assert pos_split == split_name
                 assert neg_split == split_name
 
-    def test_full_experiment_pipeline_dev_profile(self, settings, pg_engine, tmp_path):
+    def test_full_experiment_pipeline(self, settings, pg_engine, tmp_path):
         """Run the experiment pipeline: triplets -> real-pipeline ablation."""
         elements = _fetch_san_elements(pg_engine)
 
@@ -95,8 +96,12 @@ class TestM4TripletFromCorpus:
         )
         assert dataset.total > 0
 
-        # Real-pipeline ablation (dev: no fine-tuned checkpoint -> condition skipped, reported)
-        runner = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none"))
+        # Real-pipeline ablation (no fine-tuned checkpoint -> condition skipped, reported)
+        runner = AblationRunner(
+            settings=settings,
+            checkpoint_path=str(tmp_path / "none"),
+            pretrained_reranker=LexicalReranker(),
+        )
         report = runner.run(dataset)
         assert {r.condition for r in report.results} == {"no_reranker", "pretrained_reranker"}
         assert "finetuned_reranker" in report.metadata["conditions_skipped"]
@@ -113,9 +118,11 @@ class TestM4TripletFromCorpus:
         dataset = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS).generate(
             elements, triplets_per_element=2
         )
-        report = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none")).run(
-            dataset
-        )
+        report = AblationRunner(
+            settings=settings,
+            checkpoint_path=str(tmp_path / "none"),
+            pretrained_reranker=LexicalReranker(),
+        ).run(dataset)
 
         # Log to MLflow
         logger = MLflowExperimentLogger(settings=settings)

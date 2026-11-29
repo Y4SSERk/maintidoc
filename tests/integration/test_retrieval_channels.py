@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
@@ -9,11 +10,10 @@ from sqlalchemy import text
 
 from maintidoc.domain.models import (
     ElementType,
-    EmbeddingProfileMismatchError,
+    EmbeddingModelMismatchError,
     MatchType,
     RetrievedElement,
 )
-from maintidoc.ingestion.embedder import SentenceTransformerEmbeddingService
 from maintidoc.retrieval.service import RetrievalService
 from maintidoc.storage.postgres import PostgresStorageAdapter
 
@@ -23,37 +23,26 @@ pytestmark = pytest.mark.integration
 class TestRetrievalChannels:
     """Verifies PostgreSQL lexical search, exact code lookup, and Qdrant vector retrieval."""
 
-    def test_backfill_and_idempotent_execution(self, settings, pg_engine):
-        """Safely backfills content_tsvector for Rev 1.1 records and verifies idempotency."""
+    def test_ingestion_indexes_every_element_for_full_text(self, settings, pg_engine):
+        """Ingestion fills content_tsvector for every element with text (no backfill needed)."""
         pg = PostgresStorageAdapter(settings=settings, engine=pg_engine)
         active_rev = pg.get_active_revision("SAN-MAN-001")
         assert active_rev is not None, "Active revision SAN-MAN-001 must exist"
-        rev_id = active_rev["id"]
-
-        # 1. Execute safe backfill
-        updated = pg.backfill_content_tsvector(rev_id)
-        # May be > 0 on first run or 0 if already backfilled
-        assert updated >= 0
-
-        # Verify that all elements with content_text now have content_tsvector
         with pg_engine.connect() as conn:
-            stmt = text(
-                """
-                SELECT count(*) AS total,
-                       count(content_tsvector) AS populated
-                FROM elements
-                WHERE revision_id = :rev_id
-                  AND content_text IS NOT NULL
-                """
+            row = (
+                conn.execute(
+                    text(
+                        "SELECT count(*) AS total, count(content_tsvector) AS populated "
+                        "FROM elements WHERE revision_id = :rev_id AND content_text IS NOT NULL"
+                    ),
+                    {"rev_id": active_rev["id"]},
+                )
+                .mappings()
+                .first()
             )
-            row = conn.execute(stmt, {"rev_id": rev_id}).mappings().first()
-            assert row is not None
-            assert row["total"] > 100
-            assert row["total"] == row["populated"]
-
-        # 2. Idempotent re-run must update 0 rows
-        second_run = pg.backfill_content_tsvector(rev_id)
-        assert second_run == 0
+        assert row is not None
+        assert row["total"] > 100
+        assert row["total"] == row["populated"]
 
     def test_french_lexical_fts(self, settings, pg_engine):
         """French FTS retrieves relevant elements using plainto_tsquery and ts_rank.
@@ -62,7 +51,6 @@ class TestRetrievalChannels:
         FTS queries must use unaccented terms to match the indexed tsvectors.
         """
         pg = PostgresStorageAdapter(settings=settings, engine=pg_engine)
-        pg.backfill_content_tsvector()
         retrieval = RetrievalService(settings=settings, postgres=pg)
 
         # Search for concepts present in the corpus (unaccented, as extracted from PDF).
@@ -192,27 +180,17 @@ class TestRetrievalChannels:
             assert r.minio_asset_key is not None
             assert r.minio_asset_key.startswith("figures/SAN-MAN-001/1.1/")
 
-    def test_profile_mismatch_fails_explicitly(self, settings, pg_engine):
-        """Rejects vector search if embedder profile does not match corpus ingestion profile."""
+    def test_model_mismatch_fails_explicitly(self, settings, pg_engine):
+        """Refuses vector search when the corpus was embedded by other models than the query's."""
         pg = PostgresStorageAdapter(settings=settings, engine=pg_engine)
+        other = MagicMock(model_id="BAAI/bge-m3|jinaai/jina-clip-v2")
+        mismatched_service = RetrievalService(settings=settings, postgres=pg, embedder=other)
 
-        # Target embedder has profile_name="target", but corpus was ingested with "dev"
-        target_embedder = SentenceTransformerEmbeddingService()
-        mismatched_service = RetrievalService(
-            settings=settings,
-            postgres=pg,
-            embedder=target_embedder,
-        )
+        with pytest.raises(EmbeddingModelMismatchError) as exc_info:
+            mismatched_service.search_dense_text(query="contrôleur", access_groups=["technicians"])
 
-        with pytest.raises(EmbeddingProfileMismatchError) as exc_info:
-            mismatched_service.search_dense_text(
-                query="contrôleur",
-                access_groups=["technicians"],
-            )
-
-        assert "Embedding profile mismatch" in str(exc_info.value)
-        assert "target" in str(exc_info.value)
-        assert "dev" in str(exc_info.value)
+        assert "Embedding model mismatch" in str(exc_info.value)
+        assert "test-hash-embedder" in str(exc_info.value)  # what the test corpus was built with
 
     def test_candidate_revalidation_rejects_tampered_or_superseded_elements(
         self, settings, pg_engine

@@ -2,98 +2,32 @@
 
 from __future__ import annotations
 
-import importlib.util
-import math
-
 import pytest
 
-from maintidoc.ingestion.embedder import FastDevEmbeddingService
-
-# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
-requires_ml = pytest.mark.skipif(
-    importlib.util.find_spec("sentence_transformers") is None
-    or importlib.util.find_spec("torch") is None,
-    reason="needs the `ml` extra (sentence-transformers, torch)",
-)
+from maintidoc.ingestion import embedder as embedder_mod
+from maintidoc.ingestion.embedder import SentenceTransformerEmbeddingService
 
 
 @pytest.mark.unit
-def test_fast_dev_embedding_dimension_and_norm() -> None:
-    embedder = FastDevEmbeddingService()
-    texts = ["Alarme AL-01 sur fabric A", "Controleur SAN-LAB 2000"]
-    embeddings = embedder.embed_text(texts)
+def test_factory_returns_shared_service_for_configured_models(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from unittest.mock import MagicMock
 
-    assert len(embeddings) == 2
-    for emb in embeddings:
-        assert len(emb) == 1024
-        norm = math.sqrt(sum(x * x for x in emb))
-        assert pytest.approx(norm, rel=1e-3) == 1.0
-
-
-@pytest.mark.unit
-def test_fast_dev_embedding_deterministic() -> None:
-    embedder = FastDevEmbeddingService()
-    text = "Verification du disque B03 et code AL-02"
-    emb1 = embedder.embed_text([text])[0]
-    emb2 = embedder.embed_text([text])[0]
-    assert emb1 == emb2
+    monkeypatch.setattr(embedder_mod, "_check_ram", lambda **_: None)
+    embedder_mod._shared_service.cache_clear()
+    settings = MagicMock(text_embedding_model="BAAI/bge-m3", visual_embedding_model="jina/x")
+    try:
+        svc = embedder_mod.get_embedding_service(settings)
+        assert isinstance(svc, SentenceTransformerEmbeddingService)
+        assert svc.model_id == "BAAI/bge-m3|jina/x"
+        assert embedder_mod.get_embedding_service(settings) is svc  # weights loaded once
+    finally:
+        embedder_mod._shared_service.cache_clear()
 
 
 @pytest.mark.unit
-def test_fast_dev_embedding_image() -> None:
-    embedder = FastDevEmbeddingService()
-    fake_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"
-    embeddings = embedder.embed_image([fake_png])
-
-    assert len(embeddings) == 1
-    emb = embeddings[0]
-    assert len(emb) == 1024
-    norm = math.sqrt(sum(x * x for x in emb))
-    assert pytest.approx(norm, rel=1e-3) == 1.0
-
-
-@pytest.mark.unit
-def test_fast_dev_embedding_text_for_visual() -> None:
-    embedder = FastDevEmbeddingService()
-    text = "schema logique architecture SAN FIG-01"
-    vis_emb = embedder.embed_text_for_visual([text])[0]
-    text_emb = embedder.embed_text([text])[0]
-
-    assert len(vis_emb) == 1024
-    norm = math.sqrt(sum(x * x for x in vis_emb))
-    assert pytest.approx(norm, rel=1e-3) == 1.0
-
-    # Ensure separate space salts differentiate text space from visual space
-    assert vis_emb != text_emb
-
-
-@pytest.mark.unit
-def test_fast_dev_embedding_empty_batches() -> None:
-    embedder = FastDevEmbeddingService()
-    assert embedder.embed_text([]) == []
-    assert embedder.embed_image([]) == []
-    assert embedder.embed_text_for_visual([]) == []
-
-
-@pytest.mark.unit
-def test_embedding_factory_profile_selection() -> None:
-    from maintidoc.ingestion.embedder import (
-        FastDevEmbeddingService,
-        SentenceTransformerEmbeddingService,
-        get_embedding_service,
-    )
-
-    dev_svc = get_embedding_service(prefer_dev=True)
-    assert isinstance(dev_svc, FastDevEmbeddingService)
-    assert dev_svc.profile_name == "dev"
-
-    target_svc = get_embedding_service(prefer_dev=False)
-    assert isinstance(target_svc, SentenceTransformerEmbeddingService)
-    assert target_svc.profile_name == "target"
-
-
-@pytest.mark.unit
-def test_target_embedding_service_empty_batches() -> None:
+def test_embedding_service_empty_batches() -> None:
     from maintidoc.ingestion.embedder import SentenceTransformerEmbeddingService
 
     svc = SentenceTransformerEmbeddingService()
@@ -104,7 +38,7 @@ def test_target_embedding_service_empty_batches() -> None:
 
 
 @pytest.mark.unit
-def test_target_embedding_service_dimension_mismatch_raises() -> None:
+def test_embedding_service_dimension_mismatch_raises() -> None:
     from unittest.mock import MagicMock
 
     import numpy as np
@@ -122,7 +56,7 @@ def test_target_embedding_service_dimension_mismatch_raises() -> None:
 
 
 @pytest.mark.unit
-def test_target_embedding_service_zero_norm_raises() -> None:
+def test_embedding_service_zero_norm_raises() -> None:
     from unittest.mock import MagicMock
 
     import numpy as np
@@ -139,7 +73,7 @@ def test_target_embedding_service_zero_norm_raises() -> None:
 
 
 @pytest.mark.unit
-def test_target_embedding_service_image_rgb_conversion() -> None:
+def test_embedding_service_image_rgb_conversion() -> None:
     from io import BytesIO
     from unittest.mock import MagicMock
 
@@ -171,8 +105,7 @@ def test_target_embedding_service_image_rgb_conversion() -> None:
 
 
 @pytest.mark.unit
-@requires_ml
-def test_target_embedding_service_model_loading_failure_not_silent() -> None:
+def test_embedding_service_model_loading_failure_not_silent() -> None:
     from unittest.mock import patch
 
     from maintidoc.ingestion.embedder import SentenceTransformerEmbeddingService
@@ -189,8 +122,7 @@ def test_target_embedding_service_model_loading_failure_not_silent() -> None:
 
 
 @pytest.mark.unit
-@requires_ml
-def test_target_embedding_service_visual_model_failure_not_silent() -> None:
+def test_embedding_service_visual_model_failure_not_silent() -> None:
     from io import BytesIO
     from unittest.mock import patch
 

@@ -298,17 +298,6 @@ class TestTripletGenerator:
         assert "SHORT" not in all_ids
 
 
-class TestFineTunerHonesty:
-    """There is no simulated fine-tuner: dev profile must refuse instead of faking results."""
-
-    def test_dev_profile_refuses_fine_tuning(self) -> None:
-        from maintidoc.config import Profile, Settings
-        from maintidoc.experiment.fine_tuning import get_fine_tuner
-
-        with pytest.raises(RuntimeError, match="TARGET profile"):
-            get_fine_tuner(settings=Settings(maintidoc_profile=Profile.DEV))
-
-
 def _triplet(query: str, pos: str) -> Triplet:
     return Triplet(
         query=query,
@@ -340,7 +329,7 @@ class TestAblationRunner:
     """The ablation runs the real RetrievalService; here only storage/search is mocked."""
 
     def _run(self, ranked: list[str], tmp_path) -> AblationReport:
-        from maintidoc.config import Profile, Settings
+        from maintidoc.config import Settings
         from maintidoc.experiment.ablation import AblationRunner
 
         dataset = TripletDataset(test=[_triplet("q1", "GOOD"), _triplet("q2", "MISSING")])
@@ -352,7 +341,7 @@ class TestAblationRunner:
             patch("maintidoc.retrieval.service.RetrievalService", return_value=svc),
         ):
             runner = AblationRunner(
-                settings=Settings(maintidoc_profile=Profile.DEV),
+                settings=Settings(),
                 checkpoint_path=str(tmp_path / "no-ckpt"),
             )
             return runner.run(dataset)
@@ -367,7 +356,7 @@ class TestAblationRunner:
         assert r.hit_at_1 == 0.0
         assert [q["rank"] for q in r.per_query_details] == [2, 0]
 
-    def test_finetuned_condition_skipped_without_checkpoint_in_dev(self, tmp_path) -> None:
+    def test_finetuned_condition_skipped_without_checkpoint(self, tmp_path) -> None:
         report = self._run(["GOOD"], tmp_path)
         names = {r.condition for r in report.results}
         assert names == {"no_reranker", "pretrained_reranker"}

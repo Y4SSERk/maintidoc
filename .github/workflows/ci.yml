@@ -6,11 +6,11 @@ on:
   pull_request:
 
 env:
-  MAINTIDOC_PROFILE: dev
   POSTGRES_PASSWORD: ci_pg_password
   MINIO_ACCESS_KEY: maintidoc
   MINIO_SECRET_KEY: ci_minio_password
   QDRANT_API_KEY: ci_qdrant_key
+  APPROVAL_SECRET_KEY: ci-approval-secret-key-0123456789abcdef
 
 jobs:
   quality:
@@ -22,7 +22,7 @@ jobs:
         with:
           python-version: "3.14"
           enable-cache: true
-      - name: Install (core + dev + experiment + ui, no heavy ML)
+      - name: Install (runtime incl. model stack + dev + experiment + ui)
         run: uv sync --frozen --extra dev --extra experiment --extra ui
       - name: Tesseract OCR (exercises the real OCR test)
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-fra

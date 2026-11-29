@@ -32,7 +32,6 @@ class AblationCondition:
     name: str
     description: str
     reranker_enabled: bool
-    reranker_profile: str | None = None  # "pretrained", "finetuned", None
 
 
 @dataclass
@@ -46,7 +45,7 @@ class AblationResult:
     hit_at_3: float
     num_queries: int
     evaluation_duration_seconds: float
-    # Extended metrics for target-profile evaluation
+    # Extended metrics
     recall_at_5: float = 0.0
     ndcg_at_5: float = 0.0
     mrr_at_10: float = 0.0
@@ -92,19 +91,16 @@ ABLATION_CONDITIONS: list[AblationCondition] = [
         name="no_reranker",
         description="Baseline: RRF fusion only, no cross-encoder reranking",
         reranker_enabled=False,
-        reranker_profile=None,
     ),
     AblationCondition(
         name="pretrained_reranker",
         description="Pretrained BGE-Reranker-v2-m3 (no domain fine-tuning)",
         reranker_enabled=True,
-        reranker_profile="pretrained",
     ),
     AblationCondition(
         name="finetuned_reranker",
         description="BGE-Reranker-v2-m3 fine-tuned on SAN-MAN-001 domain triplets",
         reranker_enabled=True,
-        reranker_profile="finetuned",
     ),
 ]
 
@@ -118,16 +114,15 @@ def _mrr(ranks: list[int], k: int) -> float:
 
 
 class AblationRunner:
-    """Three-way reranker ablation through the REAL retrieval pipeline (any profile).
+    """Three-way reranker ablation through the REAL retrieval pipeline.
 
     Each held-out test query runs through RetrievalService (PostgreSQL + Qdrant + RRF +
     reranker); the rank of the known positive element yields Recall@5, nDCG@5 and MRR@10
     (plus MRR@3, Hit@1, Hit@3). Nothing is simulated:
 
     - no_reranker: RRF order (NoOpRerankerService).
-    - pretrained_reranker: BGE-Reranker-v2-m3 (target) or the lexical dev reranker (dev).
-    - finetuned_reranker: the fine-tuned checkpoint. In TARGET a missing checkpoint is an
-      error; in DEV the condition is skipped and reported as such.
+    - pretrained_reranker: the configured pretrained cross-encoder (BGE-Reranker-v2-m3).
+    - finetuned_reranker: the fine-tuned checkpoint; skipped (and reported) when there is none.
     """
 
     def __init__(
@@ -138,6 +133,7 @@ class AblationRunner:
         access_groups: list[str] | None = None,
         limit_per_channel: int = 10,
         top_k_retrieve: int = 10,
+        pretrained_reranker: RerankerService | None = None,
     ) -> None:
         self.settings = settings or get_settings()
         self.checkpoint_path = checkpoint_path
@@ -146,31 +142,24 @@ class AblationRunner:
         self.access_groups = access_groups or ["default", "technicians", "supervisors"]
         self.limit_per_channel = limit_per_channel
         self.top_k_retrieve = top_k_retrieve
-
-    @property
-    def profile_name(self) -> str:
-        return self.settings.maintidoc_profile.value
+        # Defaults to the configured pretrained cross-encoder (loaded on first use).
+        self.pretrained_reranker = pretrained_reranker
 
     def _rerankers(self) -> tuple[dict[str, RerankerService], dict[str, str]]:
-        from maintidoc.config import Profile
         from maintidoc.retrieval.reranker import (
-            FastDevRerankerService,
             FineTunedRerankerService,
             NoOpRerankerService,
             SentenceTransformerRerankerService,
         )
 
-        is_dev = self.settings.maintidoc_profile == Profile.DEV
-        rerankers: dict[str, RerankerService] = {"no_reranker": NoOpRerankerService()}
+        rerankers: dict[str, RerankerService] = {
+            "no_reranker": NoOpRerankerService(),
+            "pretrained_reranker": self.pretrained_reranker
+            or SentenceTransformerRerankerService(self.settings.reranker_model),
+        }
         skipped: dict[str, str] = {}
-        rerankers["pretrained_reranker"] = (
-            FastDevRerankerService()
-            if is_dev
-            else SentenceTransformerRerankerService(self.settings.reranker_model)
-        )
         ckpt = Path(self.checkpoint_path)
-        has_ckpt = ckpt.is_dir() and (ckpt / "config.json").exists()
-        if has_ckpt or not is_dev:
+        if ckpt.is_dir() and (ckpt / "config.json").exists():
             rerankers["finetuned_reranker"] = FineTunedRerankerService(
                 checkpoint_path=self.checkpoint_path, strict=True
             )
@@ -255,7 +244,6 @@ class AblationRunner:
             results=results,
             best_condition=best.condition,
             metadata={
-                "profile": self.profile_name,
                 "num_test_triplets": len(test_triplets),
                 "conditions_evaluated": len(results),
                 "conditions_skipped": skipped,
@@ -325,7 +313,6 @@ class MLflowExperimentLogger:
                             "ft_model": fine_tuning_result.get("model_name", "unknown"),
                             "ft_epochs": fine_tuning_result.get("epochs", 0),
                             "ft_learning_rate": fine_tuning_result.get("learning_rate", 0),
-                            "ft_profile": fine_tuning_result.get("profile", "unknown"),
                         }
                     )
                     mlflow.log_metrics(
@@ -338,8 +325,7 @@ class MLflowExperimentLogger:
                         }
                     )
 
-                    # Log per-epoch metrics (keys vary by profile: dev has train_loss/val_loss,
-                    # target has val_score from CERerankingEvaluator callback)
+                    # Per-epoch metrics (val_score from the CERerankingEvaluator callback)
                     for m in fine_tuning_result.get("metrics_history", []):
                         epoch = int(m.get("epoch", 0))
                         step_metrics: dict[str, float] = {}
@@ -388,11 +374,3 @@ class MLflowExperimentLogger:
         finally:
             if previous_uri:
                 mlflow.set_tracking_uri(previous_uri)
-
-
-def get_ablation_runner(
-    settings: Settings | None = None,
-    checkpoint_path: str = "models/reranker-finetuned",
-) -> AblationRunner:
-    """Return the (single, real-pipeline) ablation runner for the active profile."""
-    return AblationRunner(settings=settings or get_settings(), checkpoint_path=checkpoint_path)
