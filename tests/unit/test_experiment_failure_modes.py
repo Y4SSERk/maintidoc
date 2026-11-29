@@ -1,7 +1,8 @@
-"""Tests for M4 failure modes, edge cases, strict checkpoint checks, and regression behavior."""
+"""Reranker experiment failure modes: checkpoint handling, empty datasets, seeds, MLflow errors."""
 
 from __future__ import annotations
 
+import importlib.util
 from typing import TYPE_CHECKING
 from unittest.mock import patch
 
@@ -10,13 +11,20 @@ import pytest
 if TYPE_CHECKING:
     from pathlib import Path
 
-from maintidoc.experiment.ablation import DevAblationRunner, TargetAblationRunner
+from maintidoc.experiment.ablation import AblationRunner
 from maintidoc.experiment.fine_tuning import TargetFineTuner
 from maintidoc.experiment.triplet_generator import TripletDataset, TripletGenerator
 from maintidoc.retrieval.reranker import (
     FineTunedRerankerService,
     NoOpRerankerService,
     SentenceTransformerRerankerService,
+)
+
+# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
+requires_ml = pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="needs the `ml` extra (sentence-transformers, torch)",
 )
 
 pytestmark = pytest.mark.unit
@@ -43,6 +51,7 @@ class TestCheckpointFailureModes:
         with pytest.raises(FileNotFoundError, match=r"checkpoint path.*does not exist or is empty"):
             _ = svc.delegate
 
+    @requires_ml
     def test_corrupted_checkpoint_strict_raises_runtimeerror(self, tmp_path: Path) -> None:
         """In strict mode, a corrupted checkpoint that fails model loading raises RuntimeError."""
         corrupt_dir = tmp_path / "corrupt_ckpt"
@@ -112,15 +121,15 @@ class TestNoOpRerankerService:
 
 
 class TestEmptyEvaluationDataset:
-    def test_dev_ablation_empty_dataset(self) -> None:
+    def test_ablation_empty_dataset(self) -> None:
         empty_ds = TripletDataset(train=[], val=[], test=[])
-        report = DevAblationRunner().run(empty_ds)
+        report = AblationRunner().run(empty_ds)
         assert "error" in report.metadata
         assert len(report.results) == 0
 
     def test_target_ablation_empty_dataset(self) -> None:
         empty_ds = TripletDataset(train=[], val=[], test=[])
-        report = TargetAblationRunner().run(empty_ds)
+        report = AblationRunner().run(empty_ds)
         assert "error" in report.metadata
         assert len(report.results) == 0
 
@@ -162,6 +171,7 @@ class TestDeterministicSeedBehavior:
 
 
 class TestInvalidModelConfiguration:
+    @requires_ml
     def test_invalid_model_name_raises(self, tmp_path: Path) -> None:
         """Initializing TargetFineTuner with a non-existent HuggingFace repo should fail on train."""
         tuner = TargetFineTuner(

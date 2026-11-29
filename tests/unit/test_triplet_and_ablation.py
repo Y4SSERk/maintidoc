@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import json
+import uuid
+from typing import TYPE_CHECKING
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.experiment.triplet_generator import (
-    SPLIT_DEFINITIONS,
+    SAN_MAN_001_SPLITS,
+    Triplet,
+    TripletDataset,
     TripletGenerator,
     _extract_codes,
     _extract_keywords,
     _page_to_split,
 )
+
+if TYPE_CHECKING:
+    from maintidoc.experiment.ablation import AblationReport
 
 pytestmark = pytest.mark.unit
 
@@ -144,7 +153,7 @@ class TestPageToSplit:
 
     def test_split_definitions_cover_all_pages(self) -> None:
         all_pages = set()
-        for pages in SPLIT_DEFINITIONS.values():
+        for pages in SAN_MAN_001_SPLITS.values():
             all_pages.update(pages)
         assert all_pages == {1, 2, 3, 4, 5, 6, 7, 8, 9}
 
@@ -195,14 +204,23 @@ class TestTripletGenerator:
             ("test", dataset.test),
         ]:
             for t in triplets:
-                pos_split = _page_to_split(id_to_page[t.positive_element_id])
-                neg_split = _page_to_split(id_to_page[t.negative_element_id])
+                pos_split = _page_to_split(id_to_page[t.positive_element_id], gen.split_definitions)
+                neg_split = _page_to_split(id_to_page[t.negative_element_id], gen.split_definitions)
                 assert pos_split == split_name, (
                     f"Positive leaked: {t.positive_element_id} in {pos_split}, expected {split_name}"
                 )
                 assert neg_split == split_name, (
                     f"Negative leaked: {t.negative_element_id} in {neg_split}, expected {split_name}"
                 )
+
+    def test_generic_split_is_contiguous_and_complete(self) -> None:
+        from maintidoc.experiment.triplet_generator import contiguous_page_splits
+
+        splits = contiguous_page_splits(set(range(1, 21)))
+        assert sorted(splits["train"]) == list(range(1, 13))
+        assert sorted(splits["val"]) == [13, 14, 15]
+        assert sorted(splits["test"]) == list(range(16, 21))
+        assert contiguous_page_splits({1, 2}) == {"train": {1, 2}, "val": set(), "test": set()}
 
     def test_deterministic_with_same_seed(self) -> None:
         elements = _make_elements()
@@ -280,166 +298,95 @@ class TestTripletGenerator:
         assert "SHORT" not in all_ids
 
 
-class TestDevFineTuner:
-    """Verify dev-profile simulated fine-tuning."""
+class TestFineTunerHonesty:
+    """There is no simulated fine-tuner: dev profile must refuse instead of faking results."""
 
-    def test_simulated_training_produces_result(self, tmp_path) -> None:
-        from maintidoc.experiment.fine_tuning import DevFineTuner
-
-        elements = _make_elements()
-        gen = TripletGenerator(seed=42)
-        dataset = gen.generate(elements)
-
-        tuner = DevFineTuner(output_dir=str(tmp_path / "test-finetuned"))
-        result = tuner.train(dataset, epochs=3)
-
-        assert result.profile == "dev"
-        assert result.num_train_triplets == len(dataset.train)
-        assert result.epochs == 3
-        assert len(result.metrics_history) == 3
-        assert result.best_val_loss < 0.70
-        assert result.training_duration_seconds >= 0
-
-    def test_loss_decreases_across_epochs(self, tmp_path) -> None:
-        from maintidoc.experiment.fine_tuning import DevFineTuner
-
-        elements = _make_elements()
-        dataset = TripletGenerator(seed=42).generate(elements)
-        result = DevFineTuner(output_dir=str(tmp_path / "test-finetuned")).train(dataset, epochs=5)
-
-        losses = [m["val_loss"] for m in result.metrics_history]
-        for i in range(1, len(losses)):
-            assert losses[i] < losses[i - 1], (
-                "Val loss should decrease monotonically in dev simulation"
-            )
-
-
-class TestDevAblationRunner:
-    """Verify dev-profile ablation experiment."""
-
-    def test_produces_3_conditions(self) -> None:
-        from maintidoc.experiment.ablation import DevAblationRunner
-
-        elements = _make_elements()
-        dataset = TripletGenerator(seed=42).generate(elements)
-        runner = DevAblationRunner()
-        report = runner.run(dataset)
-
-        assert len(report.results) == 3
-        condition_names = {r.condition for r in report.results}
-        assert condition_names == {"no_reranker", "pretrained_reranker", "finetuned_reranker"}
-
-    def test_metrics_in_valid_range(self) -> None:
-        from maintidoc.experiment.ablation import DevAblationRunner
-
-        elements = _make_elements()
-        dataset = TripletGenerator(seed=42).generate(elements)
-        runner = DevAblationRunner()
-        report = runner.run(dataset)
-
-        for r in report.results:
-            assert 0.0 <= r.mrr_at_3 <= 1.0
-            assert 0.0 <= r.hit_at_1 <= 1.0
-            assert 0.0 <= r.hit_at_3 <= 1.0
-            assert r.num_queries > 0
-
-    def test_finetuned_at_least_as_good_as_no_reranker(self) -> None:
-        from maintidoc.experiment.ablation import DevAblationRunner
-
-        elements = _make_elements()
-        dataset = TripletGenerator(seed=42).generate(elements)
-        runner = DevAblationRunner()
-        report = runner.run(dataset)
-
-        metrics_by_name = {r.condition: r for r in report.results}
-        assert (
-            metrics_by_name["finetuned_reranker"].mrr_at_3
-            >= metrics_by_name["no_reranker"].mrr_at_3
-        )
-
-    def test_best_condition_identified(self) -> None:
-        from maintidoc.experiment.ablation import DevAblationRunner
-
-        elements = _make_elements()
-        dataset = TripletGenerator(seed=42).generate(elements)
-        report = DevAblationRunner().run(dataset)
-
-        assert report.best_condition in {"no_reranker", "pretrained_reranker", "finetuned_reranker"}
-
-    def test_report_serialization(self) -> None:
-        from maintidoc.experiment.ablation import DevAblationRunner
-
-        elements = _make_elements()
-        dataset = TripletGenerator(seed=42).generate(elements)
-        report = DevAblationRunner().run(dataset)
-
-        json_str = report.to_json()
-        parsed = json.loads(json_str)
-        assert len(parsed["results"]) == 3
-        assert parsed["best_condition"] != ""
-
-    def test_target_ablation_runner_embedder_selection(self) -> None:
-        from unittest.mock import MagicMock, patch
-
+    def test_dev_profile_refuses_fine_tuning(self) -> None:
         from maintidoc.config import Profile, Settings
-        from maintidoc.experiment.ablation import TargetAblationRunner
-        from maintidoc.experiment.triplet_generator import Triplet, TripletDataset
+        from maintidoc.experiment.fine_tuning import get_fine_tuner
 
-        # Setup mock settings for DEV and TARGET profiles
-        dev_settings = Settings(
-            maintidoc_profile=Profile.DEV,
-            postgres_password="fake",
-            minio_secret_key="fake",
-            mlflow_tracking_uri="http://localhost:5000",
-        )
-        target_settings = Settings(
-            maintidoc_profile=Profile.TARGET,
-            postgres_password="fake",
-            minio_secret_key="fake",
-            mlflow_tracking_uri="http://localhost:5000",
-        )
+        with pytest.raises(RuntimeError, match="TARGET profile"):
+            get_fine_tuner(settings=Settings(maintidoc_profile=Profile.DEV))
 
-        dataset = TripletDataset(
-            train=[],
-            val=[],
-            test=[
-                Triplet(
-                    query="Test query",
-                    positive="Pos text",
-                    negative="Neg text",
-                    positive_element_id="ELEM-01",
-                    negative_element_id="ELEM-02",
-                    positive_page=1,
-                    negative_page=2,
-                    generation_method="test",
-                )
-            ],
-        )
 
-        # 1. Under DEV profile, get_embedding_service should be called with prefer_dev=True
+def _triplet(query: str, pos: str) -> Triplet:
+    return Triplet(
+        query=query,
+        positive="p",
+        negative="n",
+        positive_element_id=pos,
+        negative_element_id="NEG",
+        positive_page=1,
+        negative_page=2,
+        generation_method="test",
+    )
+
+
+def _el(eid: str) -> RetrievedElement:
+    return RetrievedElement(
+        element_id=eid,
+        revision_id=uuid.uuid4(),
+        document_id="DOC",
+        page_number=1,
+        content_text=eid,
+        element_type=ElementType.TEXT_PARA,
+        score=1.0,
+        match_type=MatchType.HYBRID,
+        content_hash_sha256="h",
+    )
+
+
+class TestAblationRunner:
+    """The ablation runs the real RetrievalService; here only storage/search is mocked."""
+
+    def _run(self, ranked: list[str], tmp_path) -> AblationReport:
+        from maintidoc.config import Profile, Settings
+        from maintidoc.experiment.ablation import AblationRunner
+
+        dataset = TripletDataset(test=[_triplet("q1", "GOOD"), _triplet("q2", "MISSING")])
+        svc = MagicMock()
+        svc.search_hybrid.return_value = [_el(e) for e in ranked]
         with (
             patch("maintidoc.storage.postgres.PostgresStorageAdapter"),
             patch("maintidoc.storage.qdrant.QdrantStorageAdapter"),
-            patch("maintidoc.retrieval.service.RetrievalService"),
-            patch("maintidoc.retrieval.reranker.FineTunedRerankerService"),
-            patch("maintidoc.retrieval.reranker.SentenceTransformerRerankerService"),
-            patch("maintidoc.ingestion.embedder.get_embedding_service") as mock_get_embedder,
+            patch("maintidoc.retrieval.service.RetrievalService", return_value=svc),
         ):
-            mock_get_embedder.return_value = MagicMock()
-            runner = TargetAblationRunner(settings=dev_settings)
-            runner.run(dataset)
-            mock_get_embedder.assert_called_once_with(prefer_dev=True)
+            runner = AblationRunner(
+                settings=Settings(maintidoc_profile=Profile.DEV),
+                checkpoint_path=str(tmp_path / "no-ckpt"),
+            )
+            return runner.run(dataset)
 
-        # 2. Under TARGET profile, get_embedding_service should be called with prefer_dev=False
-        with (
-            patch("maintidoc.storage.postgres.PostgresStorageAdapter"),
-            patch("maintidoc.storage.qdrant.QdrantStorageAdapter"),
-            patch("maintidoc.retrieval.service.RetrievalService"),
-            patch("maintidoc.retrieval.reranker.FineTunedRerankerService"),
-            patch("maintidoc.retrieval.reranker.SentenceTransformerRerankerService"),
-            patch("maintidoc.ingestion.embedder.get_embedding_service") as mock_get_embedder,
-        ):
-            mock_get_embedder.return_value = MagicMock()
-            runner = TargetAblationRunner(settings=target_settings)
-            runner.run(dataset)
-            mock_get_embedder.assert_called_once_with(prefer_dev=False)
+    def test_metrics_follow_actual_ranks(self, tmp_path) -> None:
+        report = self._run(["X", "GOOD", "Y"], tmp_path)
+        by_name = {r.condition: r for r in report.results}
+        r = by_name["no_reranker"]
+        # q1: positive at rank 2 -> RR 0.5 ; q2: never retrieved -> 0
+        assert r.mrr_at_10 == 0.25
+        assert r.recall_at_5 == 0.5
+        assert r.hit_at_1 == 0.0
+        assert [q["rank"] for q in r.per_query_details] == [2, 0]
+
+    def test_finetuned_condition_skipped_without_checkpoint_in_dev(self, tmp_path) -> None:
+        report = self._run(["GOOD"], tmp_path)
+        names = {r.condition for r in report.results}
+        assert names == {"no_reranker", "pretrained_reranker"}
+        assert "finetuned_reranker" in report.metadata["conditions_skipped"]
+
+    def test_report_serialization(self, tmp_path) -> None:
+        parsed = json.loads(self._run(["GOOD"], tmp_path).to_json())
+        assert len(parsed["results"]) == 2
+        assert parsed["best_condition"] in {"no_reranker", "pretrained_reranker"}
+
+
+class TestRankingMetrics:
+    def test_metrics(self) -> None:
+        from maintidoc.evaluation.metrics import ndcg_at_k, recall_at_k, reciprocal_rank_at_k
+
+        ranked = ["a", "b", "c", "d"]
+        assert recall_at_k(ranked, {"b", "z"}, 5) == 0.5
+        assert reciprocal_rank_at_k(ranked, {"c"}, 10) == 1 / 3
+        assert reciprocal_rank_at_k(ranked, {"d"}, 3) == 0.0
+        assert ndcg_at_k(ranked, {"a"}, 5) == 1.0
+        assert 0 < ndcg_at_k(ranked, {"b"}, 5) < 1
+        assert ndcg_at_k(ranked, set(), 5) == 0.0

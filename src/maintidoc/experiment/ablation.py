@@ -8,20 +8,19 @@ from __future__ import annotations
 
 import json
 import logging
-import math
-import os
-import re
 import tempfile
 import time
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from maintidoc.config import Settings, get_settings
-from maintidoc.storage.postgres import extract_technical_identifiers
 
 if TYPE_CHECKING:
-    from maintidoc.domain.models import RetrievedElement
-    from maintidoc.experiment.triplet_generator import Triplet, TripletDataset
+    from collections.abc import Callable
+
+    from maintidoc.experiment.triplet_generator import TripletDataset
+    from maintidoc.retrieval.reranker import RerankerService
 
 logger = logging.getLogger(__name__)
 
@@ -110,146 +109,32 @@ ABLATION_CONDITIONS: list[AblationCondition] = [
 ]
 
 
-class DevAblationRunner:
-    """CPU-only ablation evaluation using deterministic scoring.
+def _frac(ranks: list[int], pred: Callable[[int], bool]) -> float:
+    return round(sum(1 for r in ranks if pred(r)) / len(ranks), 4) if ranks else 0.0
 
-    Simulates retrieval and reranking outcomes based on lexical overlap
-    scoring to validate the full pipeline without requiring model inference.
+
+def _mrr(ranks: list[int], k: int) -> float:
+    return round(sum(1.0 / r for r in ranks if 0 < r <= k) / len(ranks), 4) if ranks else 0.0
+
+
+class AblationRunner:
+    """Three-way reranker ablation through the REAL retrieval pipeline (any profile).
+
+    Each held-out test query runs through RetrievalService (PostgreSQL + Qdrant + RRF +
+    reranker); the rank of the known positive element yields Recall@5, nDCG@5 and MRR@10
+    (plus MRR@3, Hit@1, Hit@3). Nothing is simulated:
+
+    - no_reranker: RRF order (NoOpRerankerService).
+    - pretrained_reranker: BGE-Reranker-v2-m3 (target) or the lexical dev reranker (dev).
+    - finetuned_reranker: the fine-tuned checkpoint. In TARGET a missing checkpoint is an
+      error; in DEV the condition is skipped and reported as such.
     """
-
-    profile_name: str = "dev"
-
-    def __init__(self, settings: Settings | None = None) -> None:
-        self.settings = settings or get_settings()
-
-    def run(self, dataset: TripletDataset) -> AblationReport:
-        """Execute the 3-way ablation on test-split triplets."""
-        test_triplets = dataset.test
-        if not test_triplets:
-            return AblationReport(metadata={"error": "No test triplets available for evaluation."})
-
-        results: list[AblationResult] = []
-
-        for condition in ABLATION_CONDITIONS:
-            start_time = time.monotonic()
-            per_query: list[dict[str, Any]] = []
-
-            hits_at_1 = 0
-            hits_at_3 = 0
-            rr_sum = 0.0
-
-            for triplet in test_triplets:
-                rank = self._simulate_retrieval(triplet, condition)
-                is_hit_1 = rank == 1
-                is_hit_3 = rank <= 3
-                rr = 1.0 / rank if rank <= 3 else 0.0
-
-                if is_hit_1:
-                    hits_at_1 += 1
-                if is_hit_3:
-                    hits_at_3 += 1
-                rr_sum += rr
-
-                per_query.append(
-                    {
-                        "query": triplet.query[:80],
-                        "positive_id": triplet.positive_element_id,
-                        "rank": rank,
-                        "hit_at_1": is_hit_1,
-                        "hit_at_3": is_hit_3,
-                        "rr": round(rr, 4),
-                    }
-                )
-
-            n = len(test_triplets)
-            duration = time.monotonic() - start_time
-
-            results.append(
-                AblationResult(
-                    condition=condition.name,
-                    description=condition.description,
-                    mrr_at_3=round(rr_sum / n, 4) if n > 0 else 0.0,
-                    hit_at_1=round(hits_at_1 / n, 4) if n > 0 else 0.0,
-                    hit_at_3=round(hits_at_3 / n, 4) if n > 0 else 0.0,
-                    num_queries=n,
-                    evaluation_duration_seconds=round(duration, 4),
-                    per_query_details=per_query,
-                )
-            )
-
-        # Determine best condition by MRR@3
-        best = max(results, key=lambda r: r.mrr_at_3)
-
-        return AblationReport(
-            results=results,
-            best_condition=best.condition,
-            metadata={
-                "profile": "dev",
-                "num_test_triplets": len(test_triplets),
-                "conditions_evaluated": len(results),
-            },
-        )
-
-    def _simulate_retrieval(self, triplet: Triplet, condition: AblationCondition) -> int:
-        """Simulate the retrieval rank of the positive passage.
-
-        Returns rank position (1 = first). Simulates quality improvements
-        from reranking to demonstrate meaningful ablation differences.
-        """
-        query_tokens = set(re.findall(r"\w+", triplet.query.lower()))
-        pos_tokens = set(re.findall(r"\w+", triplet.positive.lower()))
-        neg_tokens = set(re.findall(r"\w+", triplet.negative.lower()))
-
-        # Base overlap scores
-        pos_overlap = len(query_tokens & pos_tokens) / max(len(query_tokens), 1)
-        neg_overlap = len(query_tokens & neg_tokens) / max(len(query_tokens), 1)
-
-        # Apply reranker simulation bonus
-        if condition.reranker_enabled:
-            # Pretrained: moderate improvement via length-normalized scoring
-            pos_len_norm = len(triplet.positive) / max(
-                len(triplet.positive) + len(triplet.negative), 1
-            )
-            if condition.reranker_profile == "finetuned":
-                # Fine-tuned: additional domain code matching bonus
-                query_codes = extract_technical_identifiers(triplet.query)
-                pos_upper = triplet.positive.upper()
-                pos_code_bonus = 0.15 if any(c in pos_upper for c in query_codes) else 0.0
-                pos_overlap += 0.10 + pos_code_bonus + pos_len_norm * 0.05
-            else:
-                pos_overlap += 0.05 + pos_len_norm * 0.03
-
-        if pos_overlap >= neg_overlap:
-            return 1
-        return 2
-
-
-# ---------------------------------------------------------------------------
-# Target-profile ablation runner (uses the real retrieval pipeline)
-# ---------------------------------------------------------------------------
-
-
-class TargetAblationRunner:
-    """Three-way ablation using the actual RetrievalService pipeline.
-
-    Runs queries drawn from the held-out test split through the production
-    retrieval stack (Qdrant + PostgreSQL + RRF + cross-encoder reranking) for
-    each of the three ablation conditions and computes Recall@5, nDCG@5,
-    MRR@10 (plus legacy MRR@3, Hit@1, Hit@3 for backward compat).
-
-    The finetuned condition requires the caller to pass ``checkpoint_path``
-    pointing to a directory produced by TargetFineTuner.  If the path is
-    absent or empty the condition falls back to the pretrained model and a
-    warning is logged.
-    """
-
-    profile_name: str = "target"
 
     def __init__(
         self,
         settings: Settings | None = None,
         checkpoint_path: str = "models/reranker-finetuned",
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         access_groups: list[str] | None = None,
         limit_per_channel: int = 10,
         top_k_retrieve: int = 10,
@@ -257,20 +142,45 @@ class TargetAblationRunner:
         self.settings = settings or get_settings()
         self.checkpoint_path = checkpoint_path
         self.document_id = document_id
-        # Grant full access for evaluation; can be overridden
-        self.access_groups = access_groups or ["san_technician", "san_admin"]
+        # Must match the groups documents are ingested with, or every query returns nothing.
+        self.access_groups = access_groups or ["default", "technicians", "supervisors"]
         self.limit_per_channel = limit_per_channel
         self.top_k_retrieve = top_k_retrieve
 
-    def run(self, dataset: TripletDataset) -> AblationReport:
-        """Execute the 3-way ablation on the test split using the real retrieval pipeline."""
-        from maintidoc.ingestion.embedder import get_embedding_service
+    @property
+    def profile_name(self) -> str:
+        return self.settings.maintidoc_profile.value
+
+    def _rerankers(self) -> tuple[dict[str, RerankerService], dict[str, str]]:
+        from maintidoc.config import Profile
         from maintidoc.retrieval.reranker import (
+            FastDevRerankerService,
             FineTunedRerankerService,
             NoOpRerankerService,
-            RerankerService,
             SentenceTransformerRerankerService,
         )
+
+        is_dev = self.settings.maintidoc_profile == Profile.DEV
+        rerankers: dict[str, RerankerService] = {"no_reranker": NoOpRerankerService()}
+        skipped: dict[str, str] = {}
+        rerankers["pretrained_reranker"] = (
+            FastDevRerankerService()
+            if is_dev
+            else SentenceTransformerRerankerService(self.settings.reranker_model)
+        )
+        ckpt = Path(self.checkpoint_path)
+        has_ckpt = ckpt.is_dir() and (ckpt / "config.json").exists()
+        if has_ckpt or not is_dev:
+            rerankers["finetuned_reranker"] = FineTunedRerankerService(
+                checkpoint_path=self.checkpoint_path, strict=True
+            )
+        else:
+            skipped["finetuned_reranker"] = f"no fine-tuned checkpoint at {self.checkpoint_path}"
+        return rerankers, skipped
+
+    def run(self, dataset: TripletDataset) -> AblationReport:
+        """Execute the ablation on the test split."""
+        from maintidoc.evaluation.metrics import first_relevant_rank, ndcg_at_k
         from maintidoc.retrieval.service import RetrievalService
         from maintidoc.storage.postgres import PostgresStorageAdapter
         from maintidoc.storage.qdrant import QdrantStorageAdapter
@@ -281,48 +191,22 @@ class TargetAblationRunner:
 
         pg = PostgresStorageAdapter(self.settings)
         qdrant = QdrantStorageAdapter(self.settings)
-        embedder = get_embedding_service(
-            prefer_dev=(self.settings.maintidoc_profile.value == "dev")
-        )
-
-        # Build reranker for each condition:
-        # 1. no_reranker: NoOpRerankerService (pure RRF fusion baseline, preserving retrieval order)
-        # 2. pretrained_reranker: SentenceTransformerRerankerService (base pretrained model)
-        # 3. finetuned_reranker: FineTunedRerankerService in strict mode (raises if checkpoint missing)
-        rerankers: dict[str, RerankerService] = {
-            "no_reranker": NoOpRerankerService(),
-            "pretrained_reranker": SentenceTransformerRerankerService(),
-            "finetuned_reranker": FineTunedRerankerService(
-                checkpoint_path=self.checkpoint_path,
-                strict=True,
-            ),
-        }
-
+        rerankers, skipped = self._rerankers()
         results: list[AblationResult] = []
 
         for condition in ABLATION_CONDITIONS:
-            reranker = rerankers[condition.name]
-            # For no_reranker condition, we still need a reranker object for the service;
-            # FastDevRerankerService is a lightweight lexical scorer (no model download).
+            # pop: each cross-encoder is released once its condition is evaluated (RAM).
+            reranker = rerankers.pop(condition.name, None)
+            if reranker is None:
+                continue
             svc = RetrievalService(
-                settings=self.settings,
-                postgres=pg,
-                qdrant=qdrant,
-                embedder=embedder,
-                reranker=reranker,
+                settings=self.settings, postgres=pg, qdrant=qdrant, reranker=reranker
             )
-
             start_time = time.monotonic()
-            rr_sum_3 = 0.0
-            rr_sum_10 = 0.0
-            hits_at_1 = 0
-            hits_at_3 = 0
-            recall_hits_5 = 0
-            dcg_at_5_sum = 0.0
+            ranks: list[int] = []
+            ndcgs: list[float] = []
             per_query: list[dict[str, Any]] = []
-
             for triplet in test_triplets:
-                retrieved: list[RetrievedElement]
                 try:
                     retrieved = svc.search_hybrid(
                         query=triplet.query,
@@ -332,84 +216,49 @@ class TargetAblationRunner:
                         top_k_rerank=self.top_k_retrieve,
                     )
                 except Exception as exc:
-                    logger.warning("TargetAblationRunner: query failed: %s", exc)
+                    logger.warning("AblationRunner: query failed: %s", exc)
                     retrieved = []
-
-                retrieved_ids = [str(el.element_id) for el in retrieved]
-                pos_id = triplet.positive_element_id
-
-                # Find rank of positive (1-based; 0 if not found)
-                rank = next(
-                    (i + 1 for i, eid in enumerate(retrieved_ids) if eid == pos_id),
-                    0,
-                )
-
-                is_hit_1 = rank == 1
-                is_hit_3 = 0 < rank <= 3
-                is_hit_5 = 0 < rank <= 5
-
-                rr3 = (1.0 / rank) if 0 < rank <= 3 else 0.0
-                rr10 = (1.0 / rank) if 0 < rank <= 10 else 0.0
-
-                # DCG contribution at position rank (up to cut-off 5)
-                dcg5 = (1.0 / math.log2(rank + 1)) if 0 < rank <= 5 else 0.0
-
-                if is_hit_1:
-                    hits_at_1 += 1
-                if is_hit_3:
-                    hits_at_3 += 1
-                if is_hit_5:
-                    recall_hits_5 += 1
-                rr_sum_3 += rr3
-                rr_sum_10 += rr10
-                dcg_at_5_sum += dcg5
-
+                ids = [el.element_id for el in retrieved]
+                relevant = {triplet.positive_element_id}
+                rank = first_relevant_rank(ids, relevant)
+                ranks.append(rank)
+                ndcgs.append(ndcg_at_k(ids, relevant, 5))
                 per_query.append(
                     {
                         "query": triplet.query[:80],
-                        "positive_id": pos_id,
+                        "positive_id": triplet.positive_element_id,
                         "rank": rank,
-                        "hit_at_1": is_hit_1,
-                        "hit_at_3": is_hit_3,
-                        "hit_at_5": is_hit_5,
-                        "rr3": round(rr3, 4),
-                        "rr10": round(rr10, 4),
-                        "dcg5": round(dcg5, 4),
+                        "retrieved": ids[:5],
                     }
                 )
 
-            n = len(test_triplets)
-            duration = time.monotonic() - start_time
-
-            # nDCG@5: ideal DCG for a single positive = 1.0 (perfect rank = 1)
-            # So IDCG@5 = 1 for each query and nDCG = DCG.
-            ndcg5 = round(dcg_at_5_sum / n, 4) if n > 0 else 0.0
+            n = len(ranks)
 
             results.append(
                 AblationResult(
                     condition=condition.name,
                     description=condition.description,
-                    mrr_at_3=round(rr_sum_3 / n, 4) if n > 0 else 0.0,
-                    hit_at_1=round(hits_at_1 / n, 4) if n > 0 else 0.0,
-                    hit_at_3=round(hits_at_3 / n, 4) if n > 0 else 0.0,
-                    recall_at_5=round(recall_hits_5 / n, 4) if n > 0 else 0.0,
-                    ndcg_at_5=ndcg5,
-                    mrr_at_10=round(rr_sum_10 / n, 4) if n > 0 else 0.0,
+                    mrr_at_3=_mrr(ranks, 3),
+                    hit_at_1=_frac(ranks, lambda r: r == 1),
+                    hit_at_3=_frac(ranks, lambda r: 0 < r <= 3),
+                    recall_at_5=_frac(ranks, lambda r: 0 < r <= 5),
+                    ndcg_at_5=round(sum(ndcgs) / n, 4),
+                    mrr_at_10=_mrr(ranks, 10),
                     num_queries=n,
-                    evaluation_duration_seconds=round(duration, 2),
+                    evaluation_duration_seconds=round(time.monotonic() - start_time, 2),
                     per_query_details=per_query,
                 )
             )
 
         best = max(results, key=lambda r: r.mrr_at_10)
-
         return AblationReport(
             results=results,
             best_condition=best.condition,
             metadata={
-                "profile": "target",
+                "profile": self.profile_name,
                 "num_test_triplets": len(test_triplets),
                 "conditions_evaluated": len(results),
+                "conditions_skipped": skipped,
                 "checkpoint_path": self.checkpoint_path,
                 "document_id": self.document_id,
             },
@@ -435,15 +284,8 @@ class MLflowExperimentLogger:
         """
         import mlflow
 
-        # Set S3 endpoint for artifact storage
-        s3_url = f"http://{self.settings.minio_endpoint}"
-        os.environ.setdefault("AWS_ACCESS_KEY_ID", self.settings.minio_access_key)
-        os.environ.setdefault("AWS_SECRET_ACCESS_KEY", self.settings.minio_secret_key)
-        os.environ.setdefault("MLFLOW_S3_ENDPOINT_URL", s3_url)
-        os.environ.setdefault("AWS_ENDPOINT_URL", s3_url)
-        os.environ.setdefault("AWS_ENDPOINT_URL_S3", s3_url)
-        os.environ.setdefault("AWS_DEFAULT_REGION", "us-east-1")
-
+        # The tracking server runs with --serve-artifacts: artifacts are uploaded through it
+        # over HTTP, so this client needs no S3 credentials (none are put in os.environ).
         previous_uri = mlflow.get_tracking_uri()
         mlflow.set_tracking_uri(self.settings.mlflow_tracking_uri)
 
@@ -476,71 +318,71 @@ class MLflowExperimentLogger:
                     }
                 )
 
-            # 2. Log fine-tuning metrics if available
-            if fine_tuning_result:
-                mlflow.log_params(
-                    {
-                        "ft_model": fine_tuning_result.get("model_name", "unknown"),
-                        "ft_epochs": fine_tuning_result.get("epochs", 0),
-                        "ft_learning_rate": fine_tuning_result.get("learning_rate", 0),
-                        "ft_profile": fine_tuning_result.get("profile", "unknown"),
-                    }
-                )
-                mlflow.log_metrics(
-                    {
-                        "ft_best_val_loss": fine_tuning_result.get("best_val_loss", 0),
-                        "ft_final_train_loss": fine_tuning_result.get("final_train_loss", 0),
-                        "ft_duration_seconds": fine_tuning_result.get(
-                            "training_duration_seconds", 0
-                        ),
-                    }
-                )
+                # 2. Log fine-tuning metrics if available
+                if fine_tuning_result:
+                    mlflow.log_params(
+                        {
+                            "ft_model": fine_tuning_result.get("model_name", "unknown"),
+                            "ft_epochs": fine_tuning_result.get("epochs", 0),
+                            "ft_learning_rate": fine_tuning_result.get("learning_rate", 0),
+                            "ft_profile": fine_tuning_result.get("profile", "unknown"),
+                        }
+                    )
+                    mlflow.log_metrics(
+                        {
+                            "ft_best_val_loss": fine_tuning_result.get("best_val_loss", 0),
+                            "ft_final_train_loss": fine_tuning_result.get("final_train_loss", 0),
+                            "ft_duration_seconds": fine_tuning_result.get(
+                                "training_duration_seconds", 0
+                            ),
+                        }
+                    )
 
-                # Log per-epoch metrics (keys vary by profile: dev has train_loss/val_loss,
-                # target has val_score from CERerankingEvaluator callback)
-                for m in fine_tuning_result.get("metrics_history", []):
-                    epoch = int(m.get("epoch", 0))
-                    step_metrics: dict[str, float] = {}
-                    for key in (
-                        "train_loss",
-                        "val_loss",
-                        "accuracy",
-                        "val_score",
-                        "best_val_score_so_far",
-                    ):
-                        if key in m:
-                            step_metrics[f"ft_{key}"] = float(m[key])
-                    if step_metrics:
-                        mlflow.log_metrics(step_metrics, step=epoch)
+                    # Log per-epoch metrics (keys vary by profile: dev has train_loss/val_loss,
+                    # target has val_score from CERerankingEvaluator callback)
+                    for m in fine_tuning_result.get("metrics_history", []):
+                        epoch = int(m.get("epoch", 0))
+                        step_metrics: dict[str, float] = {}
+                        for key in (
+                            "train_loss",
+                            "val_loss",
+                            "accuracy",
+                            "val_score",
+                            "best_val_score_so_far",
+                        ):
+                            if key in m:
+                                step_metrics[f"ft_{key}"] = float(m[key])
+                        if step_metrics:
+                            mlflow.log_metrics(step_metrics, step=epoch)
 
-            # 3. Log ablation results (all metrics including extended ones)
-            for result in ablation_report.results:
-                prefix = f"ablation_{result.condition}"
-                mlflow.log_metrics(
-                    {
-                        f"{prefix}_mrr_at_3": result.mrr_at_3,
-                        f"{prefix}_hit_at_1": result.hit_at_1,
-                        f"{prefix}_hit_at_3": result.hit_at_3,
-                        f"{prefix}_recall_at_5": result.recall_at_5,
-                        f"{prefix}_ndcg_at_5": result.ndcg_at_5,
-                        f"{prefix}_mrr_at_10": result.mrr_at_10,
-                        f"{prefix}_num_queries": result.num_queries,
-                    }
-                )
+                # 3. Log ablation results (all metrics including extended ones)
+                for result in ablation_report.results:
+                    prefix = f"ablation_{result.condition}"
+                    mlflow.log_metrics(
+                        {
+                            f"{prefix}_mrr_at_3": result.mrr_at_3,
+                            f"{prefix}_hit_at_1": result.hit_at_1,
+                            f"{prefix}_hit_at_3": result.hit_at_3,
+                            f"{prefix}_recall_at_5": result.recall_at_5,
+                            f"{prefix}_ndcg_at_5": result.ndcg_at_5,
+                            f"{prefix}_mrr_at_10": result.mrr_at_10,
+                            f"{prefix}_num_queries": result.num_queries,
+                        }
+                    )
 
-            mlflow.log_param("ablation_best_condition", ablation_report.best_condition)
+                mlflow.log_param("ablation_best_condition", ablation_report.best_condition)
 
-            # 4. Log dataset and report as artifacts
-            with tempfile.TemporaryDirectory() as tmpdir:
-                dataset_path = f"{tmpdir}/triplet_dataset.json"
-                with open(dataset_path, "w", encoding="utf-8") as f:
-                    f.write(dataset.to_json())
-                mlflow.log_artifact(dataset_path, artifact_path="m4_data")
+                # 4. Log dataset and report as artifacts
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    dataset_path = f"{tmpdir}/triplet_dataset.json"
+                    with open(dataset_path, "w", encoding="utf-8") as f:
+                        f.write(dataset.to_json())
+                    mlflow.log_artifact(dataset_path, artifact_path="m4_data")
 
-                report_path = f"{tmpdir}/ablation_report.json"
-                with open(report_path, "w", encoding="utf-8") as f:
-                    f.write(ablation_report.to_json())
-                mlflow.log_artifact(report_path, artifact_path="m4_data")
+                    report_path = f"{tmpdir}/ablation_report.json"
+                    with open(report_path, "w", encoding="utf-8") as f:
+                        f.write(ablation_report.to_json())
+                    mlflow.log_artifact(report_path, artifact_path="m4_data")
 
             return run_id
         finally:
@@ -551,16 +393,6 @@ class MLflowExperimentLogger:
 def get_ablation_runner(
     settings: Settings | None = None,
     checkpoint_path: str = "models/reranker-finetuned",
-) -> DevAblationRunner | TargetAblationRunner:
-    """Factory creating the ablation runner based on profile.
-
-    Dev profile: returns DevAblationRunner (lexical simulation, no model required).
-    Target profile: returns TargetAblationRunner (real retrieval pipeline with Recall@5,
-    nDCG@5, MRR@10 on the actual held-out test set).
-    """
-    from maintidoc.config import Profile
-
-    cfg = settings or get_settings()
-    if cfg.maintidoc_profile == Profile.DEV:
-        return DevAblationRunner(settings=cfg)
-    return TargetAblationRunner(settings=cfg, checkpoint_path=checkpoint_path)
+) -> AblationRunner:
+    """Return the (single, real-pipeline) ablation runner for the active profile."""
+    return AblationRunner(settings=settings or get_settings(), checkpoint_path=checkpoint_path)

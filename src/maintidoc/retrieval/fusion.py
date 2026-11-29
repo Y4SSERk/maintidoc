@@ -4,10 +4,12 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from maintidoc.domain.models import MatchType, RetrievedElement
+from maintidoc.domain.models import MatchType
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+
+    from maintidoc.domain.models import RetrievedElement
 
 DEFAULT_RRF_K = 60
 
@@ -100,20 +102,12 @@ def reciprocal_rank_fusion(
         merged_structured["matched_channels"] = matched_channels[eid]
         merged_structured["rrf_score"] = scores[eid]
 
-        fused_cand = RetrievedElement(
-            element_id=base.element_id,
-            revision_id=base.revision_id,
-            document_id=base.document_id,
-            page_number=base.page_number,
-            content_text=base.content_text,
-            element_type=base.element_type,
-            score=scores[eid],
-            match_type=MatchType.HYBRID,
-            content_hash_sha256=base.content_hash_sha256,
-            minio_asset_key=base.minio_asset_key,
-            access_groups=list(base.access_groups),
-            equipment_type=base.equipment_type,
-            structured_data=merged_structured,
+        fused_cand = base.model_copy(
+            update={
+                "score": scores[eid],
+                "match_type": MatchType.HYBRID,
+                "structured_data": merged_structured,
+            }
         )
         fused_results.append(fused_cand)
 

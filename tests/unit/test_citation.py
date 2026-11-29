@@ -13,6 +13,11 @@ from maintidoc.retrieval.citation import (
 )
 
 
+def _rows(rows: list[dict]) -> list[dict]:
+    """DB rows as returned by PostgresStorageAdapter.get_elements_by_ids (with doc/revision)."""
+    return [{"document_id": "SAN-MAN-001", "revision": "1.1", **r} for r in rows]
+
+
 def test_parse_citations_canonical():
     text = (
         "Selon la documentation [DOC: SAN-MAN-001 REV: 1.1 PAGE: 5 ELEM: P05-TAB01-R02], "
@@ -73,8 +78,9 @@ def test_format_untrusted_context_structure():
     assert formatted.endswith("[/UNTRUSTED_DOCUMENT_DATA]")
 
     # Provenance tags
-    assert "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 5 ELEM: P05-TAB01-R01]" in formatted
-    assert "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 3 ELEM: FIG-02]" in formatted
+    assert "=== EVIDENCE #1 ===\nCITE_AS: [1]\nELEMENT_ID: P05-TAB01-R01" in formatted
+    assert "=== EVIDENCE #2 ===\nCITE_AS: [2]\nELEMENT_ID: FIG-02" in formatted
+    assert "PAGE: 3" in formatted
     assert "ASSET_KEY: figures/SAN-MAN-001/1.1/FIG-02.png" in formatted
     assert "Chemin FC dégradé" in formatted
 
@@ -89,16 +95,21 @@ def test_citation_verifier_detects_invalid_elements_and_page_mismatch():
     verifier = CitationVerifier(postgres=mock_postgres)
 
     # Mock _fetch_elements_by_ids to return only P05-TAB01-R01 on page 5
-    verifier._fetch_elements_by_ids = MagicMock(  # type: ignore[method-assign]
-        return_value=[
-            {
-                "element_id": "P05-TAB01-R01",
-                "page_number": 5,
-                "content_text": "Code AL-01 : Alerte orange sur chemin FC.",
-                "structured_data": {},
-            }
-        ]
+    mock_postgres.get_elements_by_ids = MagicMock(
+        return_value=_rows(
+            [
+                {
+                    "element_id": "P05-TAB01-R01",
+                    "page_number": 5,
+                    "content_text": "Code AL-01 : Alerte orange sur chemin FC.",
+                    "structured_data": {},
+                }
+            ]
+        )
     )
+    mock_postgres.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1"}
+    }
 
     # 1. Valid citation
     report_valid = verifier.verify_citations(
@@ -134,16 +145,21 @@ def test_citation_verifier_detects_unsupported_technical_code_claims():
     verifier = CitationVerifier(postgres=mock_postgres)
 
     # Element contains AL-01, but the citing sentence claims AL-04
-    verifier._fetch_elements_by_ids = MagicMock(  # type: ignore[method-assign]
-        return_value=[
-            {
-                "element_id": "P05-TAB01-R01",
-                "page_number": 5,
-                "content_text": "Code AL-01 : dégradation du chemin Fibre Channel A.",
-                "structured_data": {},
-            }
-        ]
+    mock_postgres.get_elements_by_ids = MagicMock(
+        return_value=_rows(
+            [
+                {
+                    "element_id": "P05-TAB01-R01",
+                    "page_number": 5,
+                    "content_text": "Code AL-01 : dégradation du chemin Fibre Channel A.",
+                    "structured_data": {},
+                }
+            ]
+        )
     )
+    mock_postgres.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1"}
+    }
 
     text = "Le code d'erreur AL-04 impose un arrêt [DOC: SAN-MAN-001 REV: 1.1 PAGE: 5 ELEM: P05-TAB01-R01]."
     report = verifier.verify_citations(text)

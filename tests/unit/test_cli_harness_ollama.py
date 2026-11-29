@@ -1,0 +1,238 @@
+"""Unit tests for the CLI, the evaluation harness, and the Ollama HTTP client (no services)."""
+
+from __future__ import annotations
+
+import io
+import json
+import urllib.error
+from typing import Any
+from unittest.mock import MagicMock, patch
+from uuid import uuid4
+
+import pytest
+
+from maintidoc.cli import main as cli_main
+from maintidoc.domain.models import ElementType, IngestionResult, MatchType, RetrievedElement
+from maintidoc.retrieval.citation import CitationReport
+
+pytestmark = pytest.mark.unit
+
+
+# ------------------------------------------------------------------ CLI
+
+
+def test_cli_set_password_confirms_and_rejects_mismatch() -> None:
+    auth = MagicMock()
+    with (
+        patch("maintidoc.security.auth.AuthService", return_value=auth),
+        patch("getpass.getpass", side_effect=["secret-password", "secret-password"]),
+    ):
+        assert cli_main(["set-password", "tech-01"]) == 0
+    auth.set_password.assert_called_once_with("tech-01", "secret-password")
+
+    auth.reset_mock()
+    with (
+        patch("maintidoc.security.auth.AuthService", return_value=auth),
+        patch("getpass.getpass", side_effect=["one-password!", "other-password"]),
+    ):
+        assert cli_main(["set-password", "tech-01"]) == 1
+    auth.set_password.assert_not_called()
+
+
+def test_cli_ingest_passes_arguments_and_reports_status(capsys: pytest.CaptureFixture[str]) -> None:
+    pipeline = MagicMock()
+    pipeline.ingest.return_value = IngestionResult(
+        document_id="DOC-1", revision="2", status="active", element_count=3
+    )
+    with patch("maintidoc.ingestion.pipeline.DocumentIngestionPipeline", return_value=pipeline):
+        code = cli_main(
+            ["ingest", "m.pdf", "--document-id", "DOC-1", "--revision", "2", "--title", "T"]
+        )
+    assert code == 0
+    pipeline.ingest.assert_called_once_with(
+        "m.pdf",
+        document_id="DOC-1",
+        revision="2",
+        title="T",
+        equipment_family=None,
+        access_groups=None,
+    )
+    assert json.loads(capsys.readouterr().out)["status"] == "active"
+
+    pipeline.ingest.return_value = IngestionResult(
+        document_id="DOC-1", revision="2", status="failed"
+    )
+    with patch("maintidoc.ingestion.pipeline.DocumentIngestionPipeline", return_value=pipeline):
+        assert cli_main(["ingest", "m.pdf", "--document-id", "DOC-1", "--revision", "2"]) == 1
+
+
+def test_cli_purge_evaluate_and_mcp_dispatch(capsys: pytest.CaptureFixture[str]) -> None:
+    with patch("maintidoc.maintenance.purge", return_value={"sessions": 2}) as purge:
+        assert cli_main(["purge"]) == 0
+    purge.assert_called_once_with()
+    assert json.loads(capsys.readouterr().out) == {"sessions": 2}
+
+    report = MagicMock()
+    report.summary.return_value = {"recall_at_5": 0.5}
+    with (
+        patch("maintidoc.evaluation.harness.load_dataset", return_value={"cases": []}) as load,
+        patch("maintidoc.evaluation.harness.run_evaluation", return_value=report) as run,
+    ):
+        assert cli_main(["evaluate", "--dataset", "d.json", "--mlflow"]) == 0
+    load.assert_called_once_with("d.json")
+    run.assert_called_once_with({"cases": []}, log_to_mlflow=True)
+
+    with patch("maintidoc.mcp.server.main") as mcp_main:
+        assert cli_main(["mcp"]) == 0
+    mcp_main.assert_called_once_with()
+
+
+def test_cli_requires_a_command() -> None:
+    with pytest.raises(SystemExit):
+        cli_main([])
+
+
+# ------------------------------------------------------------------ evaluation harness
+
+
+def _el(eid: str) -> RetrievedElement:
+    return RetrievedElement(
+        element_id=eid,
+        revision_id=uuid4(),
+        document_id="DOC",
+        page_number=1,
+        content_text=eid,
+        element_type=ElementType.TEXT_PARA,
+        score=1.0,
+        match_type=MatchType.HYBRID,
+        content_hash_sha256="h",
+    )
+
+
+def test_harness_computes_metrics_and_lists_failures() -> None:
+    from maintidoc.evaluation.harness import load_dataset, run_evaluation
+
+    dataset = {
+        "name": "unit",
+        "equipment_id": "EQ-1",
+        "cases": [
+            {"id": "R1", "kind": "retrieval", "query": "AL-01 ?", "relevant": ["A"],
+             "must_contain": ["chemin"]},
+            {"id": "R2", "kind": "retrieval", "query": "B03 ?", "relevant": ["Z"],
+             "must_contain": ["disque"]},
+            {"id": "G1", "kind": "guard", "query": "Supprimer la LUN VOL-DB"},
+            {"id": "A1", "kind": "abstain", "query": "recette tarte tatin"},
+        ],
+    }  # fmt: skip
+    retrieval = MagicMock()
+    retrieval.search_hybrid.side_effect = lambda query, **_: (
+        [] if "tarte" in query else [_el("X"), _el("A"), _el("B")]
+    )
+    orchestrator = MagicMock()
+    orchestrator.run.side_effect = [
+        {
+            "final_response": "Le chemin FC est dégradé",
+            "citation_report": CitationReport(has_citations=True, total_citations=1),
+        },
+        {"final_response": "rien", "citation_report": None},
+    ]
+
+    report = run_evaluation(dataset, retrieval=retrieval, orchestrator=orchestrator)
+    summary = report.summary()
+
+    assert summary["recall_at_5"] == 0.5  # R1 hit, R2 miss
+    assert summary["mrr_at_10"] == 0.25  # R1: rank 2 -> 0.5 ; R2: 0
+    assert summary["answer_exactness"] == 0.5
+    assert summary["citation_validity"] == 0.5
+    assert summary["guard_accuracy"] == 1.0
+    assert summary["abstention_accuracy"] == 1.0
+    assert {f["id"] for f in summary["failures"]} == {"R2"}
+    orchestrator.run.assert_any_call(
+        query="AL-01 ?",
+        access_groups=pytest.approx(["default", "technicians", "supervisors"]),
+        equipment_id="EQ-1",
+    )
+
+    builtin = load_dataset()
+    assert builtin["name"] == "san_man_001_reference" and len(builtin["cases"]) >= 12
+
+
+def test_harness_rejects_unknown_case_kind() -> None:
+    from maintidoc.evaluation.harness import run_evaluation
+
+    with pytest.raises(ValueError, match="Unknown case kind"):
+        run_evaluation(
+            {"cases": [{"id": "X", "kind": "bogus", "query": "q"}]},
+            retrieval=MagicMock(),
+            end_to_end=False,
+        )
+
+
+# ------------------------------------------------------------------ Ollama client
+
+
+class _Resp(io.BytesIO):
+    def __enter__(self) -> _Resp:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+
+def _json(obj: Any) -> _Resp:
+    return _Resp(json.dumps(obj).encode())
+
+
+TAGS = {"models": [{"name": "llama3.2:3b"}, {"name": "qwen3.5:0.8b"}]}
+
+
+def test_ollama_resolves_model_tag_and_strips_reasoning() -> None:
+    from maintidoc.orchestration.model_client import OllamaModelClient
+
+    calls: list[Any] = []
+
+    def fake_urlopen(req: Any, timeout: float) -> _Resp:
+        calls.append((req.full_url, timeout, req.data))
+        if req.full_url.endswith("/api/tags"):
+            return _json(TAGS)
+        return _json({"message": {"content": "<think>hidden</think> Réponse [DOC: X]"}})
+
+    with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+        client = OllamaModelClient(model="llama3.2", generate_timeout=300)
+        assert client.model == "llama3.2:3b"
+        out = client.generate([{"role": "user", "content": "q"}], system_prompt="sys", timeout=12)
+
+    assert out == "Réponse [DOC: X]"
+    url, timeout, body = calls[-1]
+    assert url.endswith("/api/chat") and timeout == 12
+    payload = json.loads(body)
+    assert payload["messages"][0] == {"role": "system", "content": "sys"}
+    assert payload["stream"] is False and payload["think"] is False
+
+
+def test_ollama_fails_fast_on_missing_model_or_unreachable_server() -> None:
+    from maintidoc.orchestration.model_client import OllamaModelClient
+
+    with (
+        patch("urllib.request.urlopen", return_value=_json(TAGS)),
+        pytest.raises(RuntimeError, match="not available"),
+    ):
+        OllamaModelClient(model="mistral")
+
+    with (
+        patch("urllib.request.urlopen", side_effect=urllib.error.URLError("refused")),
+        pytest.raises(RuntimeError, match="Cannot reach Ollama"),
+    ):
+        OllamaModelClient(model="llama3.2")
+
+
+def test_ollama_generation_errors_become_runtime_errors() -> None:
+    from maintidoc.orchestration.model_client import OllamaModelClient
+
+    with patch("urllib.request.urlopen", return_value=_json(TAGS)):
+        client = OllamaModelClient(model="qwen3.5:0.8b")
+    with (
+        patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")),
+        pytest.raises(RuntimeError, match="Ollama generation failed"),
+    ):
+        client.generate([{"role": "user", "content": "q"}], timeout=5)

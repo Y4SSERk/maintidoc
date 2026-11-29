@@ -14,6 +14,11 @@ from maintidoc.retrieval.reranker import FastDevRerankerService
 from maintidoc.ui.app import load_visual_asset_bytes
 
 
+def _rows(rows: list[dict]) -> list[dict]:
+    """DB rows as returned by PostgresStorageAdapter.get_elements_by_ids (with doc/revision)."""
+    return [{"document_id": "SAN-MAN-001", "revision": "1.1", **r} for r in rows]
+
+
 def _make_el(
     element_id: str,
     content_text: str,
@@ -119,7 +124,7 @@ def test_dev_mock_model_client_insufficient_evidence_and_grounded_response() -> 
         system_prompt=(
             "[UNTRUSTED_DOCUMENT_DATA]\n"
             "=== EVIDENCE #1 ===\n"
-            "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 6 ELEM: P06-TAB01-R02]\n"
+            "CITE_AS: [1]\n"
             "ELEMENT_ID: P06-TAB01-R02\n"
             "DOCUMENT: SAN-MAN-001 (Revision 1.1)\n"
             "PAGE: 6\n"
@@ -130,7 +135,7 @@ def test_dev_mock_model_client_insufficient_evidence_and_grounded_response() -> 
         ),
     )
     assert "PSU-B fan speed threshold exceeded" in grounded_resp
-    assert "[DOC: SAN-MAN-001 REV: 1.1 PAGE: 6 ELEM: P06-TAB01-R02]" in grounded_resp
+    assert "[1]" in grounded_resp
 
 
 def test_citation_verifier_distinguishes_no_citations_vs_verified_vs_ungrounded() -> None:
@@ -138,16 +143,21 @@ def test_citation_verifier_distinguishes_no_citations_vs_verified_vs_ungrounded(
     mock_pg = MagicMock()
     mock_pg.get_active_revision.return_value = {"id": uuid4(), "revision": "1.1"}
     verifier = CitationVerifier(postgres=mock_pg)
-    verifier._fetch_elements_by_ids = MagicMock(  # type: ignore[method-assign]
-        return_value=[
-            {
-                "element_id": "P05-TAB01-R01",
-                "page_number": 5,
-                "content_text": "AL-01: FC link down.",
-                "structured_data": {},
-            }
-        ]
+    mock_pg.get_elements_by_ids = MagicMock(
+        return_value=_rows(
+            [
+                {
+                    "element_id": "P05-TAB01-R01",
+                    "page_number": 5,
+                    "content_text": "AL-01: FC link down.",
+                    "structured_data": {},
+                }
+            ]
+        )
     )
+    mock_pg.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1"}
+    }
 
     rep_none = verifier.verify_citations("No citations in this answer.")
     assert rep_none.verification_status == "no_citations"

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import logging
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import MatchType, RetrievedElement
+from maintidoc.inference import model_slot
 from maintidoc.storage.postgres import extract_technical_identifiers
+from maintidoc.text_utils import STOPWORDS
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder
@@ -32,6 +35,24 @@ class RerankerService(Protocol):
         ...
 
 
+def _as_reranked(scored: list[tuple[float, RetrievedElement]]) -> list[RetrievedElement]:
+    """Return copies of candidates carrying their rerank score and provenance of the old score."""
+    return [
+        cand.model_copy(
+            update={
+                "score": score,
+                "match_type": MatchType.RERANKED,
+                "structured_data": {
+                    **cand.structured_data,
+                    "original_score": cand.score,
+                    "rerank_score": score,
+                },
+            }
+        )
+        for score, cand in scored
+    ]
+
+
 class NoOpRerankerService:
     """Pass-through reranker preserving candidate order (pure RRF baseline).
 
@@ -51,39 +72,7 @@ class NoOpRerankerService:
         return candidates[:top_k]
 
 
-_STOPWORDS = frozenset(
-    {
-        "the",
-        "and",
-        "for",
-        "are",
-        "what",
-        "with",
-        "this",
-        "that",
-        "from",
-        "how",
-        "can",
-        "les",
-        "des",
-        "une",
-        "que",
-        "qui",
-        "dans",
-        "pour",
-        "sur",
-        "avec",
-        "est",
-        "sont",
-        "par",
-        "pas",
-        "plus",
-        "faire",
-        "cas",
-        "quelles",
-        "quels",
-    }
-)
+_STOPWORDS = STOPWORDS
 
 
 class FastDevRerankerService:
@@ -144,31 +133,7 @@ class FastDevRerankerService:
 
         top_candidates = scored[:top_k]
 
-        reranked_elements: list[RetrievedElement] = []
-        for score, cand in top_candidates:
-            merged_structured = dict(cand.structured_data)
-            merged_structured["original_score"] = cand.score
-            merged_structured["rerank_score"] = score
-
-            reranked_elements.append(
-                RetrievedElement(
-                    element_id=cand.element_id,
-                    revision_id=cand.revision_id,
-                    document_id=cand.document_id,
-                    page_number=cand.page_number,
-                    content_text=cand.content_text,
-                    element_type=cand.element_type,
-                    score=score,
-                    match_type=MatchType.RERANKED,
-                    content_hash_sha256=cand.content_hash_sha256,
-                    minio_asset_key=cand.minio_asset_key,
-                    access_groups=list(cand.access_groups),
-                    equipment_type=cand.equipment_type,
-                    structured_data=merged_structured,
-                )
-            )
-
-        return reranked_elements
+        return _as_reranked(top_candidates)
 
 
 class SentenceTransformerRerankerService:
@@ -187,11 +152,12 @@ class SentenceTransformerRerankerService:
     @property
     def model(self) -> CrossEncoder:
         """Lazy load the CrossEncoder model."""
-        if self._model is None:
-            from sentence_transformers import CrossEncoder
+        with model_slot():
+            if self._model is None:
+                from sentence_transformers import CrossEncoder
 
-            self._model = CrossEncoder(self.model_name_or_path)
-        return self._model
+                self._model = CrossEncoder(self.model_name_or_path)
+            return self._model
 
     def rerank(
         self,
@@ -203,8 +169,12 @@ class SentenceTransformerRerankerService:
         if not candidates:
             return []
 
-        pairs = [(query, cand.content_text) for cand in candidates]
-        raw_scores: Any = self.model.predict(pairs)
+        # (query, passage) pairs; typed loosely because sentence-transformers 5 annotates
+        # predict() with a broad invariant union that a list of str tuples cannot match.
+        pairs: list[Any] = [(query, cand.content_text) for cand in candidates]
+        model = self.model
+        with model_slot():
+            raw_scores: Any = model.predict(pairs)
 
         scored: list[tuple[float, RetrievedElement]] = []
         for idx, cand in enumerate(candidates):
@@ -214,31 +184,7 @@ class SentenceTransformerRerankerService:
         scored.sort(key=lambda pair: (-pair[0], pair[1].page_number, pair[1].element_id))
         top_candidates = scored[:top_k]
 
-        reranked_elements: list[RetrievedElement] = []
-        for score, cand in top_candidates:
-            merged_structured = dict(cand.structured_data)
-            merged_structured["original_score"] = cand.score
-            merged_structured["rerank_score"] = score
-
-            reranked_elements.append(
-                RetrievedElement(
-                    element_id=cand.element_id,
-                    revision_id=cand.revision_id,
-                    document_id=cand.document_id,
-                    page_number=cand.page_number,
-                    content_text=cand.content_text,
-                    element_type=cand.element_type,
-                    score=score,
-                    match_type=MatchType.RERANKED,
-                    content_hash_sha256=cand.content_hash_sha256,
-                    minio_asset_key=cand.minio_asset_key,
-                    access_groups=list(cand.access_groups),
-                    equipment_type=cand.equipment_type,
-                    structured_data=merged_structured,
-                )
-            )
-
-        return reranked_elements
+        return _as_reranked(top_candidates)
 
 
 class FineTunedRerankerService:
@@ -333,5 +279,19 @@ def get_reranker_service(
     if use_dev:
         return FastDevRerankerService()
     if checkpoint_path:
-        return FineTunedRerankerService(checkpoint_path=checkpoint_path)
-    return SentenceTransformerRerankerService()
+        return FineTunedRerankerService(
+            checkpoint_path=checkpoint_path, fallback_model=cfg.reranker_model
+        )
+    # A checkpoint promoted by `maintidoc finetune-reranker` (it beat the pretrained model on
+    # the held-out ablation) replaces the pretrained reranker.
+    finetuned = Path(cfg.finetuned_reranker_path)
+    if (finetuned / "config.json").is_file():
+        logger.info("Using fine-tuned reranker from %s", finetuned)
+        return _shared_reranker(str(finetuned))
+    return _shared_reranker(cfg.reranker_model)
+
+
+@lru_cache(maxsize=2)
+def _shared_reranker(model_name: str) -> SentenceTransformerRerankerService:
+    """One loaded cross-encoder per model name per process."""
+    return SentenceTransformerRerankerService(model_name)

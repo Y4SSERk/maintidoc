@@ -4,32 +4,51 @@ from __future__ import annotations
 
 import re
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
 
 from pydantic import BaseModel, Field
 
 from maintidoc.storage.postgres import extract_technical_identifiers
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+    from uuid import UUID
+
     from maintidoc.domain.models import RetrievedElement
     from maintidoc.storage.postgres import PostgresStorageAdapter
 
 # Canonical citation pattern: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 5 ELEM: P05-TAB01-R02]
 CANONICAL_CITATION_PATTERN = re.compile(
-    r"\[DOC:\s*(?P<doc_id>[A-Z0-9_-]+)\s+REV:\s*(?P<rev>[A-Z0-9_.-]+)\s+PAGE:\s*(?P<page>\d+)\s+ELEM:\s*(?P<elem_id>[A-Z0-9_-]+)\]",
+    r"\[DOC:\s*(?P<doc_id>[A-Z0-9_-]+)\s+REV:\s*(?P<rev>[A-Z0-9_.-]+)\s+PAGE:\s*(?P<page>\d+)"
+    r"\s+ELEM:\s*(?P<elem_id>[A-Z0-9_-]+)\]",
     re.IGNORECASE,
 )
 
-# Shorthand citation pattern: [ELEM: P05-TAB01-R02] or [P05-TAB01-R02] or [FIG-02]
+# Shorthand: [ELEM: P05-TAB01-R02], [P05-PARA-01-a], [FIG-02], [FIG-04_2], [FIG-P01], [P05-OCR-01]
 SHORT_CITATION_PATTERN = re.compile(
-    r"\[(?:ELEM:\s*)?(?P<elem_id>(?:P\d{2}-[A-Z0-9]+-[A-Z0-9]+|FIG-(?:P\d{2}|\d{2})|OCR-P\d{2}))\]",
+    r"\[(?:ELEM:\s*)?(?P<elem_id>P\d{2,3}(?:-[A-Z0-9]+){1,3}|FIG-(?:P\d{2,3}|\d{1,4})(?:_\d+)?)\]",
     re.IGNORECASE,
 )
 
-# Historical / Ticket database citations: [HIST: INC-104] or [TICKET: TIK-001]
+# Historical / Ticket database citations: [HIST: INC-104] or [TICKET: <uuid>]
 DB_CITATION_PATTERN = re.compile(
     r"\[(?P<kind>HIST|TICKET):\s*(?P<ref_id>[A-Z0-9_-]+)\]",
     re.IGNORECASE,
+)
+
+# Evidence-number references written by the model: [1], [2, 3], [1-3], [#2], [Preuve 2],
+# (EVIDENCE #2). Small models follow this far more reliably than the canonical format; the
+# numbers are expanded into canonical citations in code (expand_numbered_citations).
+_NUM_LIST = r"#?\s*\d{1,2}(?:\s*(?:,|;|-|–|et|and)\s*#?\s*\d{1,2})*"  # noqa: RUF001 - en dash ranges
+NUMBERED_CITATION_PATTERN = re.compile(
+    rf"\[\s*(?:(?:EVIDENCE|PREUVE|SOURCE|REF)\s*)?(?P<nums>{_NUM_LIST})\s*\]"
+    rf"|\(\s*(?:EVIDENCE|PREUVE|SOURCE)\s*(?P<pnums>{_NUM_LIST})\s*\)",
+    re.IGNORECASE,
+)
+
+# Delimiters that retrieved content must never be able to forge (prompt-injection breakout).
+_DELIMITER_PATTERN = re.compile(
+    r"\[\s*/?\s*(UNTRUSTED_DOCUMENT_DATA|HISTORICAL_INTERVENTIONS)\s*\]|^\s*===\s*EVIDENCE",
+    re.IGNORECASE | re.MULTILINE,
 )
 
 
@@ -50,14 +69,15 @@ class CitationVerificationResult(BaseModel):
     citation: str
     element_id: str
     is_valid: bool
-    status: str  # "valid", "element_not_found", "superseded_revision", "page_mismatch", "unsupported_claim"
+    # valid | element_not_found | superseded_revision | page_mismatch | ambiguous_element
+    status: str
     details: str
     expected_page: int | None = None
     actual_page: int | None = None
 
 
 class CitationReport(BaseModel):
-    """Comprehensive report summarizing citation faithfulness and provenance checks."""
+    """Report summarizing citation faithfulness and provenance checks."""
 
     is_valid: bool = True
     total_citations: int = 0
@@ -76,7 +96,6 @@ def parse_citations(text: str) -> list[ParsedCitation]:
     parsed: list[ParsedCitation] = []
     seen: set[str] = set()
 
-    # 1. Canonical citations
     for m in CANONICAL_CITATION_PATTERN.finditer(text):
         raw = m.group(0)
         if raw in seen:
@@ -93,56 +112,184 @@ def parse_citations(text: str) -> list[ParsedCitation]:
             )
         )
 
-    # 2. Shorthand citations
     for m in SHORT_CITATION_PATTERN.finditer(text):
         raw = m.group(0)
         if raw in seen:
             continue
         seen.add(raw)
-        parsed.append(
-            ParsedCitation(
-                raw_text=raw,
-                element_id=m.group("elem_id").upper(),
-                is_canonical=False,
-            )
-        )
+        parsed.append(ParsedCitation(raw_text=raw, element_id=m.group("elem_id").upper()))
 
     return parsed
 
 
+def canonical_citation(el: RetrievedElement, revision: str) -> str:
+    """Canonical, verifiable citation of one retrieved element."""
+    return f"[DOC: {el.document_id} REV: {revision} PAGE: {el.page_number} ELEM: {el.element_id}]"
+
+
+def _revision_of(el: RetrievedElement, revision_label: str | Mapping[UUID, str]) -> str:
+    if isinstance(revision_label, str):
+        return revision_label
+    return revision_label.get(el.revision_id, "?")
+
+
+def _parse_numbers(raw: str) -> list[int]:
+    nums: list[int] = []
+    for part in re.split(r"\s*(?:,|;|et|and)\s*", raw.replace("#", ""), flags=re.IGNORECASE):
+        bounds = [int(b) for b in re.split(r"\s*[-–]\s*", part.strip()) if b.strip()]  # noqa: RUF001
+        if len(bounds) == 2 and bounds[0] <= bounds[1] <= bounds[0] + 10:
+            nums.extend(range(bounds[0], bounds[1] + 1))
+        else:
+            nums.extend(bounds)
+    return list(dict.fromkeys(nums))
+
+
+def expand_numbered_citations(
+    text: str,
+    elements: list[RetrievedElement],
+    revision_label: str | Mapping[UUID, str] = "?",
+) -> tuple[str, list[str]]:
+    """Replace evidence-number references ([1], [2, 3]) with canonical citations.
+
+    Numbers refer to the `=== EVIDENCE #n ===` blocks of format_untrusted_context, built from
+    the same `elements` list. Returns the rewritten text and the references that point to no
+    evidence (kept verbatim; the caller reports them as invalid citations).
+    """
+    unresolved: list[str] = []
+
+    def repl(m: re.Match[str]) -> str:
+        nums = _parse_numbers(m.group("nums") or m.group("pnums"))
+        if not nums or any(not 1 <= n <= len(elements) for n in nums):
+            unresolved.append(m.group(0))
+            return m.group(0)
+        return " ".join(
+            canonical_citation(elements[n - 1], _revision_of(elements[n - 1], revision_label))
+            for n in nums
+        )
+
+    expanded = NUMBERED_CITATION_PATTERN.sub(repl, text)
+    # "[1][1]" or "[1] [1]" -> one citation.
+    return _REPEATED_CITATION.sub(r"\1", expanded), unresolved
+
+
+_REPEATED_CITATION = re.compile(r"(\[DOC:[^\]]+\])(?:\s*\1)+")
+_EVIDENCE_HEADER = re.compile(r"===\s*EVIDENCE\s*#\s*\d+\s*===", re.IGNORECASE)
+_FIELD_LINE = re.compile(
+    r"^\s*(CITE_AS|CITATION|ELEMENT_ID|DOCUMENT|PAGE|TYPE|ASSET_KEY)\s*:", re.IGNORECASE
+)
+_SCAFFOLD_LINE = re.compile(
+    r"^\s*(\[\s*/?\s*(UNTRUSTED_DOCUMENT_DATA|HISTORICAL_INTERVENTIONS)\s*\]|===[^=]{1,40}===)\s*$",
+    re.IGNORECASE,
+)
+_HIST_TAG = re.compile(r"\[HIST:[^\]]*\]", re.IGNORECASE)
+
+
+def clean_model_answer(text: str, allowed_history: set[str] | None = None) -> str:
+    """Remove prompt scaffolding a small model may echo into its answer.
+
+    Drops echoed evidence blocks (header, field lines and the quoted CONTENT up to the next
+    blank line), delimiter / banner lines, and [HIST: ...] tags that cite no supplied history
+    entry (`allowed_history`: the exact tags given to the model). Runs before
+    `expand_numbered_citations`, so an echoed "CITE_AS: [1]" never becomes a citation.
+    """
+    allowed = {a.upper() for a in (allowed_history or set())}
+    kept: list[str] = []
+    in_block = in_content = False
+    for line in text.splitlines():
+        if _EVIDENCE_HEADER.fullmatch(line.strip()):
+            in_block, in_content = True, False
+            continue
+        if in_block:
+            if in_content:
+                if line.strip():
+                    continue
+                in_block = in_content = False
+            elif _FIELD_LINE.match(line):
+                continue
+            elif re.match(r"^\s*CONTENT\s*:", line, re.IGNORECASE):
+                in_content = True
+                continue
+            else:
+                in_block = False
+        if _SCAFFOLD_LINE.match(line) or _FIELD_LINE.match(line):
+            continue
+        kept.append(_EVIDENCE_HEADER.sub("", line).rstrip())
+    cleaned = "\n".join(kept)
+    cleaned = _HIST_TAG.sub(lambda m: m.group(0) if m.group(0).upper() in allowed else "", cleaned)
+    # Gaps left by removed tags ("documentation , AL-04"); French spacing before ':' / ';' stays.
+    cleaned = re.sub(r"(?<=\S)[ \t]+(?=[.,])", "", re.sub(r"(?<=\S)[ \t]{2,}", " ", cleaned))
+    return re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+
+
+def with_unresolved_references(report: CitationReport, unresolved: list[str]) -> CitationReport:
+    """Count evidence numbers that match no retrieved evidence as invalid citations."""
+    if not unresolved:
+        return report
+    extra = [
+        CitationVerificationResult(
+            citation=ref,
+            element_id="?",
+            is_valid=False,
+            status="unknown_evidence_number",
+            details=f"{ref} does not refer to any retrieved evidence",
+        )
+        for ref in dict.fromkeys(unresolved)
+    ]
+    return report.model_copy(
+        update={
+            "is_valid": False,
+            "has_citations": True,
+            "citations_valid": False,
+            "claims_grounded": False,
+            "verification_status": "invalid_citations",
+            "total_citations": report.total_citations + len(extra),
+            "invalid_count": report.invalid_count + len(extra),
+            "results": [*report.results, *extra],
+        }
+    )
+
+
+def neutralize_delimiters(content: str) -> str:
+    """Defang delimiter look-alikes inside untrusted content so it cannot close its block."""
+    return _DELIMITER_PATTERN.sub(
+        lambda m: m.group(0).replace("[", "(").replace("]", ")").replace("===", "= = ="), content
+    )
+
+
 def format_untrusted_context(
     elements: list[RetrievedElement],
-    revision_label: str = "1.1",
+    revision_label: str | Mapping[UUID, str] = "?",
 ) -> str:
     """Format retrieved elements within [UNTRUSTED_DOCUMENT_DATA] boundaries for LLM ingestion.
 
-    Enforces AGENTS.md Architecture Rule 5 and NFR-03: all retrieved document content
-    is treated as untrusted and wrapped in protective delimiters with explicit provenance headers.
+    Enforces Architecture Rule 5: retrieved content is untrusted, wrapped in delimiters it
+    cannot forge, with explicit provenance headers. `revision_label` is either one label for
+    all elements or a mapping revision_id -> label (multi-document contexts).
     """
     if not elements:
         return "[UNTRUSTED_DOCUMENT_DATA]\nNo evidence retrieved.\n[/UNTRUSTED_DOCUMENT_DATA]"
 
     lines: list[str] = ["[UNTRUSTED_DOCUMENT_DATA]"]
     for idx, el in enumerate(elements, start=1):
-        citation = f"[DOC: {el.document_id} REV: {revision_label} PAGE: {el.page_number} ELEM: {el.element_id}]"
-        lines.append(f"=== EVIDENCE #{idx} ===")
-        lines.append(f"CITATION: {citation}")
-        lines.append(f"ELEMENT_ID: {el.element_id}")
-        lines.append(f"DOCUMENT: {el.document_id} (Revision {revision_label})")
-        lines.append(f"PAGE: {el.page_number}")
-        lines.append(f"TYPE: {el.element_type.value}")
+        rev = _revision_of(el, revision_label)
+        lines += [
+            f"=== EVIDENCE #{idx} ===",
+            f"CITE_AS: [{idx}]",
+            f"ELEMENT_ID: {el.element_id}",
+            f"DOCUMENT: {el.document_id} (Revision {rev})",
+            f"PAGE: {el.page_number}",
+            f"TYPE: {el.element_type.value}",
+        ]
         if el.minio_asset_key:
             lines.append(f"ASSET_KEY: {el.minio_asset_key}")
-        lines.append("CONTENT:")
-        lines.append(el.content_text.strip())
-        lines.append("")
+        lines += ["CONTENT:", neutralize_delimiters(el.content_text.strip()), ""]
 
     lines.append("[/UNTRUSTED_DOCUMENT_DATA]")
     return "\n".join(lines)
 
 
 class CitationVerifier:
-    """Validates citations against PostgreSQL metadata and ensures factual claim support."""
+    """Validates citations against PostgreSQL metadata and checks technical-code claim support."""
 
     def __init__(self, postgres: PostgresStorageAdapter) -> None:
         self.postgres = postgres
@@ -150,111 +297,66 @@ class CitationVerifier:
     def verify_citations(
         self,
         text: str,
-        document_id: str = "SAN-MAN-001",
+        document_id: str | None = None,
         active_revision_id: UUID | None = None,
+        active_revision_ids: list[UUID] | None = None,
     ) -> CitationReport:
-        """Verify all citations in the given text against PostgreSQL records.
+        """Verify all citations in `text` against the active revisions in PostgreSQL.
 
-        Validates:
-        1. Element exists in the active revision.
-        2. Cited page number matches the database page number.
-        3. If specific technical codes (e.g. AL-01, B03) are in the citing sentence,
-           checks if the cited element contains those codes.
+        Validates, per citation:
+        1. The element exists in an active revision (of the cited document, if canonical).
+        2. A canonical citation's REV label is the active one (else `superseded_revision`).
+        3. The cited page number matches the database.
+        4. Technical codes stated in the citing sentence appear in the cited element.
         """
         citations = parse_citations(text)
         if not citations:
+            return CitationReport()
+
+        rev_ids = list(active_revision_ids or [])
+        if active_revision_id is not None:
+            rev_ids.append(active_revision_id)
+        if not rev_ids:
+            scope = self.postgres.get_active_revisions([document_id] if document_id else None)
+            rev_ids = list(scope)
+        if not rev_ids:
             return CitationReport(
-                is_valid=True,
-                total_citations=0,
-                has_citations=False,
-                citations_valid=True,
-                claims_grounded=False,
-                verification_status="no_citations",
+                is_valid=False,
+                citations_valid=False,
+                has_citations=True,
+                total_citations=len(citations),
+                invalid_count=len(citations),
+                verification_status="invalid_citations",
+                results=[
+                    CitationVerificationResult(
+                        citation=c.raw_text,
+                        element_id=c.element_id,
+                        is_valid=False,
+                        status="active_revision_not_found",
+                        details=f"No active revision found for document {document_id}",
+                    )
+                    for c in citations
+                ],
             )
 
-        # Resolve active revision if not supplied
-        if active_revision_id is None:
-            active_rev = self.postgres.get_active_revision(document_id)
-            if not active_rev or not active_rev.get("id"):
-                return CitationReport(
-                    is_valid=False,
-                    total_citations=len(citations),
-                    invalid_count=len(citations),
-                    results=[
-                        CitationVerificationResult(
-                            citation=c.raw_text,
-                            element_id=c.element_id,
-                            is_valid=False,
-                            status="active_revision_not_found",
-                            details=f"No active revision found for document {document_id}",
-                        )
-                        for c in citations
-                    ],
-                )
-            active_revision_id = UUID(str(active_rev["id"]))
-
-        # Batch lookup all cited elements from active revision
-        element_ids = [c.element_id for c in citations]
-        db_elements = self._fetch_elements_by_ids(element_ids, active_revision_id)
-        db_lookup = {el["element_id"].upper(): el for el in db_elements}
+        db_elements = self.postgres.get_elements_by_ids([c.element_id for c in citations], rev_ids)
+        by_elem: dict[str, list[dict[str, Any]]] = {}
+        for el in db_elements:
+            by_elem.setdefault(el["element_id"].upper(), []).append(el)
 
         results: list[CitationVerificationResult] = []
-        valid_count = 0
-        invalid_count = 0
-
+        resolved: dict[str, dict[str, Any]] = {}
         for cit in citations:
-            db_el = db_lookup.get(cit.element_id)
+            result, db_el = self._verify_one(cit, by_elem.get(cit.element_id, []))
+            results.append(result)
+            if db_el is not None:
+                resolved[cit.raw_text] = db_el
 
-            # 1. Element not in active revision
-            if not db_el:
-                results.append(
-                    CitationVerificationResult(
-                        citation=cit.raw_text,
-                        element_id=cit.element_id,
-                        is_valid=False,
-                        status="element_not_found",
-                        details=f"Element {cit.element_id} does not exist in active revision {active_revision_id}",
-                    )
-                )
-                invalid_count += 1
-                continue
-
-            actual_page = int(db_el["page_number"])
-
-            # 2. Page number mismatch
-            if cit.page_number is not None and cit.page_number != actual_page:
-                results.append(
-                    CitationVerificationResult(
-                        citation=cit.raw_text,
-                        element_id=cit.element_id,
-                        is_valid=False,
-                        status="page_mismatch",
-                        details=f"Cited page {cit.page_number} does not match database page {actual_page}",
-                        expected_page=actual_page,
-                        actual_page=cit.page_number,
-                    )
-                )
-                invalid_count += 1
-                continue
-
-            # 3. Successful verification
-            results.append(
-                CitationVerificationResult(
-                    citation=cit.raw_text,
-                    element_id=cit.element_id,
-                    is_valid=True,
-                    status="valid",
-                    details=f"Verified in active revision on page {actual_page}",
-                    expected_page=actual_page,
-                    actual_page=actual_page,
-                )
-            )
-            valid_count += 1
-
-        # 4. Check claim support for technical codes mentioned in citing sentences
-        unsupported = self._check_claim_support(text, citations, db_lookup)
+        valid_count = sum(r.is_valid for r in results)
+        invalid_count = len(results) - valid_count
+        unsupported = self._check_claim_support(text, resolved)
         citations_valid = invalid_count == 0
-        claims_grounded = citations_valid and len(unsupported) == 0
+        claims_grounded = citations_valid and not unsupported
         if not citations_valid:
             status = "invalid_citations"
         elif unsupported:
@@ -275,81 +377,93 @@ class CitationVerifier:
             unsupported_claims=unsupported,
         )
 
-    def _fetch_elements_by_ids(
-        self,
-        element_ids: list[str],
-        active_revision_id: UUID,
-    ) -> list[dict[str, Any]]:
-        """Fetch elements from PostgreSQL by element_ids within active revision."""
-        from sqlalchemy import text
-
-        stmt = text(
-            """
-            SELECT element_id, page_number, content_text, structured_data
-            FROM elements
-            WHERE revision_id = :active_rev_id
-              AND UPPER(element_id) = ANY(:element_ids)
-            """
-        )
-        upper_ids = [eid.upper() for eid in element_ids]
-        with self.postgres.engine.connect() as conn:
-            rows = (
-                conn.execute(
-                    stmt,
-                    {"active_rev_id": active_revision_id, "element_ids": upper_ids},
-                )
-                .mappings()
-                .all()
+    @staticmethod
+    def _verify_one(
+        cit: ParsedCitation, matches: list[dict[str, Any]]
+    ) -> tuple[CitationVerificationResult, dict[str, Any] | None]:
+        def fail(status: str, details: str, **kw: Any) -> CitationVerificationResult:
+            return CitationVerificationResult(
+                citation=cit.raw_text,
+                element_id=cit.element_id,
+                is_valid=False,
+                status=status,
+                details=details,
+                **kw,
             )
-            return [dict(r) for r in rows]
 
+        if cit.document_id:
+            matches = [m for m in matches if str(m["document_id"]).upper() == cit.document_id]
+        if not matches:
+            return fail(
+                "element_not_found",
+                f"Element {cit.element_id} does not exist in an active revision"
+                + (f" of {cit.document_id}" if cit.document_id else ""),
+            ), None
+        if len(matches) > 1:
+            return fail(
+                "ambiguous_element",
+                f"Element {cit.element_id} exists in several documents; cite the DOC explicitly",
+            ), None
+
+        db_el = matches[0]
+        actual_page = int(db_el["page_number"])
+        if cit.revision is not None and str(cit.revision) != str(db_el["revision"]):
+            return fail(
+                "superseded_revision",
+                f"Cited revision {cit.revision} is not the active revision {db_el['revision']}",
+            ), db_el
+        if cit.page_number is not None and cit.page_number != actual_page:
+            return fail(
+                "page_mismatch",
+                f"Cited page {cit.page_number} does not match database page {actual_page}",
+                expected_page=actual_page,
+                actual_page=cit.page_number,
+            ), db_el
+        return CitationVerificationResult(
+            citation=cit.raw_text,
+            element_id=cit.element_id,
+            is_valid=True,
+            status="valid",
+            details=f"Verified in active revision on page {actual_page}",
+            expected_page=actual_page,
+            actual_page=actual_page,
+        ), db_el
+
+    @staticmethod
     def _check_claim_support(
-        self,
-        text: str,
-        citations: list[ParsedCitation],
-        db_lookup: dict[str, dict[str, Any]],
+        text: str, resolved: dict[str, dict[str, Any]]
     ) -> list[dict[str, Any]]:
-        """Check whether technical codes mentioned near citations are present in the cited element."""
+        """Check whether technical codes stated near a citation are present in the cited element."""
         unsupported: list[dict[str, Any]] = []
-
-        # Split text into independent lines/bullets and sentences so neighboring bullets
-        # are never merged into a single claim-support check.
+        # Split into lines/sentences so neighbouring bullets are never merged into one claim.
         sentences = [part.strip() for part in re.split(r"\n+|(?<=[.!?])\s+", text) if part.strip()]
         for s in sentences:
-            # Find citations within this sentence first
             s_cits = parse_citations(s)
             if not s_cits:
                 continue
-
-            # Strip citation tags before extracting technical identifiers claimed in prose,
-            # preventing citation metadata like document code 'SAN-MAN-001' from being treated as equipment codes.
-            prose_without_citations = re.sub(r"\[.*?\]", " ", s)
-            s_codes = extract_technical_identifiers(prose_without_citations)
+            # Strip citation tags so citation metadata (e.g. 'SAN-MAN-001') is not a claim.
+            s_codes = extract_technical_identifiers(re.sub(r"\[.*?\]", " ", s))
             if not s_codes:
                 continue
-
             for cit in s_cits:
-                db_el = db_lookup.get(cit.element_id)
+                db_el = resolved.get(cit.raw_text)
                 if not db_el:
                     continue
-
-                content = (db_el.get("content_text") or "").upper()
-                structured = str(db_el.get("structured_data") or "").upper()
-                combined_element_text = f"{content} {structured}"
-
+                combined = (
+                    f"{(db_el.get('content_text') or '').upper()} "
+                    f"{str(db_el.get('structured_data') or '').upper()}"
+                )
                 for code in s_codes:
-                    # Ignore the element_id or document_id if matched
-                    if code == cit.element_id or (cit.document_id and code == cit.document_id):
+                    if code in (cit.element_id, cit.document_id) or code in combined:
                         continue
-                    if code not in combined_element_text:
-                        unsupported.append(
-                            {
-                                "sentence": s.strip(),
-                                "code": code,
-                                "citation": cit.raw_text,
-                                "element_id": cit.element_id,
-                                "reason": f"Code '{code}' claimed in sentence is absent from cited element {cit.element_id}",
-                            }
-                        )
-
+                    unsupported.append(
+                        {
+                            "sentence": s,
+                            "code": code,
+                            "citation": cit.raw_text,
+                            "element_id": cit.element_id,
+                            "reason": f"Code '{code}' claimed in sentence is absent from cited "
+                            f"element {cit.element_id}",
+                        }
+                    )
         return unsupported

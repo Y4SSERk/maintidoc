@@ -12,6 +12,11 @@ from maintidoc.retrieval.reranker import FastDevRerankerService
 from maintidoc.retrieval.service import RetrievalService
 
 
+def _rows(rows: list[dict]) -> list[dict]:
+    """DB rows as returned by PostgresStorageAdapter.get_elements_by_ids (with doc/revision)."""
+    return [{"document_id": "SAN-MAN-001", "revision": "1.1", **r} for r in rows]
+
+
 def _make_el(
     element_id: str,
     content_text: str,
@@ -40,22 +45,27 @@ def test_citation_verifier_evaluates_markdown_bullets_independently() -> None:
     mock_pg = MagicMock()
     mock_pg.get_active_revision.return_value = {"id": uuid4(), "revision": "1.1"}
     verifier = CitationVerifier(postgres=mock_pg)
-    verifier._fetch_elements_by_ids = MagicMock(  # type: ignore[method-assign]
-        return_value=[
-            {
-                "element_id": "P05-TAB01-R01",
-                "page_number": 5,
-                "content_text": "Code: AL-01 | Check DIAG-FC-01 and FIG-02.",
-                "structured_data": {},
-            },
-            {
-                "element_id": "P07-TAB01-R02",
-                "page_number": 7,
-                "content_text": "Ticket: INC-117 | Disk B03 pre-alert.",
-                "structured_data": {},
-            },
-        ]
+    mock_pg.get_elements_by_ids = MagicMock(
+        return_value=_rows(
+            [
+                {
+                    "element_id": "P05-TAB01-R01",
+                    "page_number": 5,
+                    "content_text": "Code: AL-01 | Check DIAG-FC-01 and FIG-02.",
+                    "structured_data": {},
+                },
+                {
+                    "element_id": "P07-TAB01-R02",
+                    "page_number": 7,
+                    "content_text": "Ticket: INC-117 | Disk B03 pre-alert.",
+                    "structured_data": {},
+                },
+            ]
+        )
     )
+    mock_pg.get_active_revisions.return_value = {
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1"}
+    }
 
     grounded_bullets = (
         "**Retrieved Technical Findings:**\n"
@@ -89,10 +99,12 @@ def test_search_hybrid_abstains_on_unrelated_dense_only_results() -> None:
     """Unrelated dense nearest neighbors with zero lexical/exact/term overlap return []."""
     pg = MagicMock()
     rev_id = UUID("410a4548-111a-40b0-abaa-377d3eceb0e2")
-    pg.get_active_revision.return_value = {"id": rev_id, "revision": "1.1"}
+    pg.get_active_revisions.return_value = {
+        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+    }
     pg.search_lexical.return_value = []
     pg.search_exact_identifiers.return_value = []
-    pg.revalidate_elements.side_effect = lambda candidates, **_: candidates
+    pg.revalidate_elements.side_effect = lambda candidates, *_a, **_k: candidates
 
     qdrant = MagicMock()
     qdrant.get_collection_embedding_profiles.return_value = set()
@@ -130,7 +142,7 @@ def test_dev_mock_model_client_abstains_when_evidence_is_unrelated() -> None:
         system_prompt=(
             "[UNTRUSTED_DOCUMENT_DATA]\n"
             "=== EVIDENCE #1 ===\n"
-            "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE: 6 ELEM: P06-PARA-02]\n"
+            "CITE_AS: [1]\n"
             "TYPE: text_para\n"
             "CONTENT:\n"
             "Procedure standard non intrusive PROC-SAN-01.\n"
@@ -138,7 +150,7 @@ def test_dev_mock_model_client_abstains_when_evidence_is_unrelated() -> None:
         ),
     )
     assert "Insufficient evidence" in resp
-    assert "[DOC: SAN-MAN-001" not in resp
+    assert "[1]" not in resp
     assert "Standard non intrusive" not in resp
 
 
@@ -146,10 +158,12 @@ def test_search_hybrid_preserves_image_only_and_combined_queries_without_lexical
     """Image-only and combined text+image queries preserve visual results without lexical overlap."""
     pg = MagicMock()
     rev_id = UUID("410a4548-111a-40b0-abaa-377d3eceb0e2")
-    pg.get_active_revision.return_value = {"id": rev_id, "revision": "1.1"}
+    pg.get_active_revisions.return_value = {
+        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+    }
     pg.search_lexical.return_value = []
     pg.search_exact_identifiers.return_value = []
-    pg.revalidate_elements.side_effect = lambda candidates, **_: candidates
+    pg.revalidate_elements.side_effect = lambda candidates, *_a, **_k: candidates
 
     fig = _make_el(
         "FIG-04",

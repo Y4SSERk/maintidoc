@@ -1,7 +1,8 @@
-"""Cross-encoder fine-tuning pipeline on domain-specific triplets.
+"""Cross-encoder fine-tuning pipeline on domain-specific triplets (TARGET profile only).
 
-Supports both dev-profile (CPU-only simulated training) and target-profile
-(actual SentenceTransformers CrossEncoder training).
+Real SentenceTransformers CrossEncoder training; nothing is simulated. On CPU-only hosts,
+`trainable_layers` freezes all but the top encoder layers (plus the classification head),
+which keeps memory and time within reach of a laptop while still adapting the ranking.
 """
 
 from __future__ import annotations
@@ -55,96 +56,6 @@ class FineTuningResult:
         }
 
 
-class DevFineTuner:
-    """CPU-only simulated fine-tuning for local development and testing.
-
-    Does not perform actual gradient updates. Simulates a training loop
-    with deterministic decreasing loss values to validate the full pipeline
-    (triplet loading, epoch iteration, metric logging, model saving).
-    """
-
-    profile_name: str = "dev"
-
-    def __init__(
-        self,
-        model_name: str = "BAAI/bge-reranker-v2-m3",
-        output_dir: str = "models/reranker-finetuned",
-    ) -> None:
-        self.model_name = model_name
-        self.output_dir = output_dir
-
-    def train(
-        self,
-        dataset: TripletDataset,
-        epochs: int = 3,
-        learning_rate: float = 2e-5,
-        batch_size: int = 16,
-    ) -> FineTuningResult:
-        """Simulate a fine-tuning run with deterministic metrics."""
-        start_time = time.monotonic()
-
-        n_train = len(dataset.train)
-        n_val = len(dataset.val)
-
-        # Simulate decreasing loss per epoch
-        metrics_history: list[dict[str, float]] = []
-        base_train_loss = 0.65
-        base_val_loss = 0.70
-
-        for epoch in range(1, epochs + 1):
-            decay = 0.85**epoch
-            train_loss = round(base_train_loss * decay, 4)
-            val_loss = round(base_val_loss * decay, 4)
-            accuracy = round(1.0 - val_loss, 4)
-
-            metrics_history.append(
-                {
-                    "epoch": epoch,
-                    "train_loss": train_loss,
-                    "val_loss": val_loss,
-                    "accuracy": accuracy,
-                }
-            )
-
-        best_val = min(m["val_loss"] for m in metrics_history)
-        final_train = metrics_history[-1]["train_loss"]
-
-        # Save simulated model metadata
-        output_path = Path(self.output_dir)
-        output_path.mkdir(parents=True, exist_ok=True)
-        meta_path = output_path / "training_metadata.json"
-        meta_path.write_text(
-            json.dumps(
-                {
-                    "base_model": self.model_name,
-                    "profile": "dev",
-                    "simulated": True,
-                    "epochs": epochs,
-                    "triplets": n_train,
-                    "best_val_loss": best_val,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-
-        duration = time.monotonic() - start_time
-
-        return FineTuningResult(
-            model_name=self.model_name,
-            profile="dev",
-            num_train_triplets=n_train,
-            num_val_triplets=n_val,
-            epochs=epochs,
-            learning_rate=learning_rate,
-            best_val_loss=best_val,
-            final_train_loss=final_train,
-            training_duration_seconds=round(duration, 2),
-            output_path=str(output_path),
-            metrics_history=metrics_history,
-        )
-
-
 class TargetFineTuner:
     """GPU/CPU cross-encoder fine-tuning using SentenceTransformers.
 
@@ -161,10 +72,15 @@ class TargetFineTuner:
         output_dir: str = "models/reranker-finetuned",
         seed: int = 42,
         device: str | None = None,
+        trainable_layers: int | None = None,
+        max_length: int = 256,
     ) -> None:
         self.model_name = model_name
         self.output_dir = output_dir
         self.seed = seed
+        # None trains every layer; N trains only the top N encoder layers + the head.
+        self.trainable_layers = trainable_layers
+        self.max_length = max_length
         # Auto-detect device: use CUDA if available, else CPU
         self.device = device or _detect_device()
 
@@ -245,7 +161,11 @@ class TargetFineTuner:
             logger.info("Epoch %d — val_score=%.4f (best=%.4f)", epoch, score, best_val_score)
 
         # --- Initialise model ---
-        model = CrossEncoder(self.model_name, num_labels=1, device=self.device)
+        model = CrossEncoder(
+            self.model_name, num_labels=1, device=self.device, max_length=self.max_length
+        )
+        trainable, total = _freeze_lower_layers(model.model, self.trainable_layers)
+        logger.info("Trainable parameters: %d / %d", trainable, total)
 
         output_path = Path(self.output_dir)
         output_path.mkdir(parents=True, exist_ok=True)
@@ -281,6 +201,10 @@ class TargetFineTuner:
             "epochs": epochs,
             "learning_rate": learning_rate,
             "batch_size": batch_size,
+            "max_length": self.max_length,
+            "trainable_layers": self.trainable_layers,
+            "trainable_parameters": trainable,
+            "total_parameters": total,
             "num_train_pairs": len(train_samples),
             "num_val_triplets": len(dataset.val),
             "best_val_score": round(best_val_score, 4),
@@ -308,6 +232,22 @@ class TargetFineTuner:
         )
 
 
+def _freeze_lower_layers(hf_model: Any, trainable_layers: int | None) -> tuple[int, int]:
+    """Freeze the encoder except its top `trainable_layers` layers; returns (trainable, total)."""
+    if trainable_layers is not None:
+        base = getattr(hf_model, hf_model.base_model_prefix)
+        layers = base.encoder.layer
+        if not 0 < trainable_layers <= len(layers):
+            raise ValueError(f"trainable_layers must be in 1..{len(layers)}")
+        for param in base.parameters():
+            param.requires_grad = False
+        for layer in layers[-trainable_layers:]:
+            for param in layer.parameters():
+                param.requires_grad = True
+    params = list(hf_model.parameters())
+    return sum(p.numel() for p in params if p.requires_grad), sum(p.numel() for p in params)
+
+
 def _detect_device() -> str:
     """Return 'cuda' if a CUDA GPU is available, else 'cpu'."""
     try:
@@ -323,9 +263,23 @@ def get_fine_tuner(
     output_dir: str = "models/reranker-finetuned",
     seed: int = 42,
     device: str | None = None,
-) -> DevFineTuner | TargetFineTuner:
-    """Factory creating the appropriate fine-tuner based on profile."""
+    trainable_layers: int | None = None,
+) -> TargetFineTuner:
+    """Return the real cross-encoder fine-tuner.
+
+    There is deliberately no simulated fine-tuner: fake loss curves and placeholder
+    checkpoints would contaminate experiment results and the target checkpoint directory.
+    """
     cfg = settings or get_settings()
     if cfg.maintidoc_profile == Profile.DEV:
-        return DevFineTuner(output_dir=output_dir)
-    return TargetFineTuner(output_dir=output_dir, seed=seed, device=device)
+        raise RuntimeError(
+            "Reranker fine-tuning requires the TARGET profile (real model weights). "
+            "Set MAINTIDOC_PROFILE=target."
+        )
+    return TargetFineTuner(
+        model_name=cfg.reranker_model,
+        output_dir=output_dir,
+        seed=seed,
+        device=device,
+        trainable_layers=trainable_layers,
+    )

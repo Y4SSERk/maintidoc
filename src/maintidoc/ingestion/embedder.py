@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import hashlib
-import math
 import warnings
+from functools import lru_cache
 from typing import Any, Protocol
 
 import numpy as np
+
+from maintidoc.config import Profile, Settings, get_settings
+from maintidoc.inference import model_slot
 
 
 class EmbeddingService(Protocol):
@@ -174,27 +177,34 @@ class SentenceTransformerEmbeddingService:
         self._visual_model: Any = None
 
     def _get_text_model(self) -> Any:
-        if self._text_model is None:
-            from sentence_transformers import SentenceTransformer
+        with model_slot():
+            if self._text_model is None:
+                from sentence_transformers import SentenceTransformer
 
-            self._text_model = SentenceTransformer(self.text_model_name)
-        return self._text_model
+                self._text_model = SentenceTransformer(self.text_model_name)
+            return self._text_model
 
     def _get_visual_model(self) -> Any:
-        if self._visual_model is None:
-            from sentence_transformers import SentenceTransformer
+        with model_slot():
+            if self._visual_model is None:
+                from sentence_transformers import SentenceTransformer
 
-            self._visual_model = SentenceTransformer(self.visual_model_name, trust_remote_code=True)
-        return self._visual_model
+                self._visual_model = SentenceTransformer(
+                    self.visual_model_name, trust_remote_code=True
+                )
+            return self._visual_model
+
+    @staticmethod
+    def _encode(model: Any, inputs: list[Any]) -> list[list[float]]:
+        with model_slot():
+            embeddings = model.encode(inputs, normalize_embeddings=True)
+        return [emb.tolist() for emb in embeddings]
 
     def embed_text(self, texts: list[str]) -> list[list[float]]:
         """Encode text using BGE-M3 text encoder."""
         if not texts:
             return []
-        model = self._get_text_model()
-        embeddings = model.encode(texts, normalize_embeddings=True)
-        raw_list = [emb.tolist() for emb in embeddings]
-        return self._validate_and_normalize(raw_list)
+        return self._validate_and_normalize(self._encode(self._get_text_model(), texts))
 
     def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
         """Encode images using Jina CLIP v2 image encoder with context-managed RGB conversion."""
@@ -209,49 +219,53 @@ class SentenceTransformerEmbeddingService:
         for b in images_bytes:
             with Image.open(BytesIO(b)) as img:
                 images.append(img.convert("RGB"))
-        embeddings = model.encode(images, normalize_embeddings=True)
-        raw_list = [emb.tolist() for emb in embeddings]
-        return self._validate_and_normalize(raw_list)
+        return self._validate_and_normalize(self._encode(model, images))
 
     def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
         """Encode text query in Jina CLIP v2 shared space using its text encoder."""
         if not texts:
             return []
-        model = self._get_visual_model()
-        embeddings = model.encode(texts, normalize_embeddings=True)
-        raw_list = [emb.tolist() for emb in embeddings]
-        return self._validate_and_normalize(raw_list)
+        return self._validate_and_normalize(self._encode(self._get_visual_model(), texts))
 
     def _validate_and_normalize(self, embeddings_list: list[list[float]]) -> list[list[float]]:
-        """Strictly validate dimension and L2 normalization before vectors reach storage.
+        """Strictly validate dimension and L2-normalize before vectors reach storage.
 
         Raises ValueError if any vector does not match target_dim (no silent truncation/padding).
         """
-        result: list[list[float]] = []
-        for emb in embeddings_list:
-            if len(emb) != self.target_dim:
-                raise ValueError(
-                    f"Embedding dimension mismatch: expected {self.target_dim}, got {len(emb)}. "
-                    "Target profile forbids silent padding or truncation."
-                )
-            norm = math.sqrt(sum(x * x for x in emb))
-            if norm == 0.0:
-                raise ValueError("Zero-norm embedding vector encountered; cannot L2 normalize.")
-            # Renormalize to guarantee unit length within numerical tolerance
-            result.append([x / norm for x in emb])
+        arr = np.asarray(embeddings_list, dtype=np.float32)
+        if arr.ndim != 2 or arr.shape[1] != self.target_dim:
+            got = arr.shape[1] if arr.ndim == 2 else arr.shape
+            raise ValueError(
+                f"Embedding dimension mismatch: expected {self.target_dim}, got {got}. "
+                "Target profile forbids silent padding or truncation."
+            )
+        norms = np.linalg.norm(arr, axis=1, keepdims=True)
+        if np.any(norms == 0.0):
+            raise ValueError("Zero-norm embedding vector encountered; cannot L2 normalize.")
+        result: list[list[float]] = (arr / norms).tolist()
         return result
 
 
-def get_embedding_service(prefer_dev: bool = True) -> EmbeddingService:
-    """Factory creating the appropriate embedding service.
+@lru_cache(maxsize=2)
+def _shared_target_service(
+    text_model: str, visual_model: str
+) -> SentenceTransformerEmbeddingService:
+    """One process-wide target embedder per model pair: ingestion and retrieval share weights."""
+    return SentenceTransformerEmbeddingService(text_model, visual_model)
 
-    When prefer_dev=True (default), returns FastDevEmbeddingService for fast,
-    deterministic, offline local development and test execution.
 
-    When prefer_dev=False (TARGET profile), instantiates SentenceTransformerEmbeddingService.
-    If the target model cannot be loaded, raises the underlying exception immediately to prevent
-    silent substitution of simulated embeddings in production pipelines.
+def get_embedding_service(
+    prefer_dev: bool | None = None, settings: Settings | None = None
+) -> EmbeddingService:
+    """Factory creating the embedding service for the active profile.
+
+    prefer_dev overrides the profile; otherwise the profile comes from settings. The target
+    service raises immediately on model-loading failure: simulated embeddings are never
+    silently substituted in production pipelines.
     """
+    cfg = settings or get_settings()
+    if prefer_dev is None:
+        prefer_dev = cfg.maintidoc_profile == Profile.DEV
     if prefer_dev:
         return FastDevEmbeddingService()
-    return SentenceTransformerEmbeddingService()
+    return _shared_target_service(cfg.text_embedding_model, cfg.visual_embedding_model)

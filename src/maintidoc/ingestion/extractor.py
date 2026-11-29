@@ -1,10 +1,18 @@
-"""PDF document parser extracting text, tables, and figures with PyMuPDF."""
+"""PDF document parser extracting text, tables, figures and OCR text with PyMuPDF.
+
+Scanned (image-only) pages are OCR'd with Tesseract through PyMuPDF when Tesseract and its
+language data are installed (found via TESSDATA_PREFIX or the `tesseract` binary). Without it,
+such pages are kept as a flagged placeholder (`ocr_status: "unavailable"`) that the ingestion
+report lists as a warning; their text is never invented.
+"""
 
 from __future__ import annotations
 
 import hashlib
 import io
+import logging
 import re
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -13,12 +21,57 @@ from PIL import Image
 
 from maintidoc.domain.models import ElementType, ExtractedChunk
 
+logger = logging.getLogger(__name__)
+pymupdf.no_recommend_layout()  # silence the optional-package hint printed on every run
+
+MIN_OCR_BLOCK_CHARS = 20  # same floor as DocumentChunker.min_chars_per_chunk
+BOLD_FLAG = 16  # PyMuPDF span flag
+SUBHEADING_MAX_RATIO = 1.4  # sub-headings ~1.2x body text; section titles ~1.7x
+TABLE_TITLE_MAX_CHARS = 120
+
+
+@lru_cache(maxsize=1)
+def find_tessdata() -> str | None:
+    """Tesseract language-data directory, or None when Tesseract is not installed."""
+    try:
+        return str(pymupdf.get_tessdata())
+    except RuntimeError:
+        return None
+
+
+def ensure_unique_element_ids(chunks: list[ExtractedChunk]) -> list[ExtractedChunk]:
+    """Guarantee element_id uniqueness within a revision.
+
+    Element IDs key both PostgreSQL rows and deterministic Qdrant point IDs, so a collision
+    would silently overwrite a vector. Duplicates get a page prefix, then a numeric suffix.
+    """
+    seen: set[str] = set()
+    for chunk in chunks:
+        candidate = chunk.element_id
+        if candidate in seen:
+            candidate = f"P{chunk.page_number:02d}-{chunk.element_id}"
+            n = 2
+            while candidate in seen:
+                candidate = f"P{chunk.page_number:02d}-{chunk.element_id}-{n}"
+                n += 1
+            chunk.structured_data.setdefault("original_element_id", chunk.element_id)
+            chunk.element_id = candidate
+        seen.add(candidate)
+    return chunks
+
 
 class PDFExtractor:
     """Extracts structured text paragraphs, table rows, and figures from PDF technical manuals."""
 
-    def __init__(self, low_text_threshold: int = 50) -> None:
+    def __init__(
+        self,
+        low_text_threshold: int = 50,
+        ocr_languages: str = "fra+eng",
+        ocr_dpi: int = 300,
+    ) -> None:
         self.low_text_threshold = low_text_threshold
+        self.ocr_languages = ocr_languages
+        self.ocr_dpi = ocr_dpi
 
     def extract(self, pdf_path: str | Path) -> list[ExtractedChunk]:
         """Extract all searchable elements from the PDF file.
@@ -42,7 +95,7 @@ class PDFExtractor:
         finally:
             doc.close()
 
-        return chunks
+        return ensure_unique_element_ids(chunks)
 
     def _process_page(self, page: pymupdf.Page, page_number: int) -> list[ExtractedChunk]:
         """Process a single PDF page extracting tables, text blocks, and figures."""
@@ -51,15 +104,19 @@ class PDFExtractor:
 
         # Check for scanned or low-text page
         if len(raw_text) < self.low_text_threshold:
-            ocr_chunk = self._handle_scanned_page(page, page_number)
-            return [ocr_chunk]
+            return self._handle_scanned_page(page, page_number)
 
         # 1. Extract tables first and record their bounding boxes
         table_rects: list[pymupdf.Rect] = []
         tables = page.find_tables()
+        headings = self._headings(page) if tables.tables else []
         for tab_idx, table in enumerate(tables.tables, start=1):
-            table_rects.append(pymupdf.Rect(table.bbox))
-            table_chunks = self._extract_table_rows(table, page_number, tab_idx)
+            rect = pymupdf.Rect(table.bbox)
+            table_rects.append(rect)
+            # Nearest heading above the table (e.g. "Exemple de ticket a preparer").
+            above = [text for y1, text in headings if y1 <= rect.y0 + 1]
+            title = above[-1] if above else ""
+            table_chunks = self._extract_table_rows(table, page_number, tab_idx, title)
             page_chunks.extend(table_chunks)
 
         # 2. Extract embedded figures
@@ -72,10 +129,43 @@ class PDFExtractor:
 
         return page_chunks
 
+    @staticmethod
+    def _headings(page: pymupdf.Page) -> list[tuple[float, str]]:
+        """Headings of the page, top to bottom, as (bottom y, text).
+
+        Only sub-headings (bold, at most SUBHEADING_MAX_RATIO x the body font size, e.g. "Exemple
+        de ticket a preparer") carry a title; section titles (larger) are kept with an empty
+        text so they end the scope of the sub-heading above them. A section title is too broad
+        to prefix rows with: its words would match every row of the section.
+        """
+        lines: list[tuple[float, str, float, bool]] = []
+        for block in page.get_text("dict").get("blocks", []):
+            for line in block.get("lines", []):
+                spans = [s for s in line.get("spans", []) if s.get("text", "").strip()]
+                if not spans:
+                    continue
+                text = " ".join("".join(s["text"] for s in spans).split())
+                bold = all(int(s.get("flags", 0)) & BOLD_FLAG for s in spans)
+                size = max(float(s.get("size", 0.0)) for s in spans)
+                lines.append((float(line["bbox"][3]), text, size, bold))
+        body = sorted(size for _, _, size, bold in lines if not bold)
+        body_size = body[len(body) // 2] if body else 0.0
+        found: list[tuple[float, str]] = []
+        for y1, text, size, bold in lines:
+            if not bold or not 0 < len(text) <= TABLE_TITLE_MAX_CHARS:
+                continue
+            is_sub = body_size == 0.0 or size <= body_size * SUBHEADING_MAX_RATIO
+            found.append((y1, text if is_sub else ""))
+        return sorted(found)
+
     def _extract_table_rows(
-        self, table: Any, page_number: int, tab_idx: int
+        self, table: Any, page_number: int, tab_idx: int, title: str = ""
     ) -> list[ExtractedChunk]:
-        """Extract individual rows from a table as searchable elements."""
+        """Extract individual rows from a table as searchable elements.
+
+        Each row is prefixed with the table's title so that a row read alone (retrieval,
+        citation) keeps its meaning, e.g. "Exemple de ticket a preparer — Champ: Titre | ...".
+        """
         rows_chunks: list[ExtractedChunk] = []
         extracted_data = table.extract()
         if not extracted_data or len(extracted_data) < 2:
@@ -98,6 +188,8 @@ class PDFExtractor:
             row_content = " | ".join(row_text_parts)
             if not row_content.strip():
                 continue
+            if title:
+                row_content = f"{title} — {row_content}"
 
             element_id = f"P{page_number:02d}-TAB{tab_idx:02d}-R{row_idx:02d}"
             content_hash = hashlib.sha256(row_content.encode("utf-8")).hexdigest()
@@ -113,6 +205,7 @@ class PDFExtractor:
                         "row_data": row_dict,
                         "table_index": tab_idx,
                         "row_index": row_idx,
+                        "table_title": title,
                     },
                     content_hash_sha256=content_hash,
                 )
@@ -129,8 +222,9 @@ class PDFExtractor:
 
         page_text = page.get_text()
 
-        # Find figure label on page, e.g. FIG-04
-        fig_refs = re.findall(r"FIG-\d+", page_text)
+        # Prefer the label *defined* on this page ("FIG-04 : caption"), not one merely mentioned.
+        defined = re.findall(r"^\s*(FIG-\d+)\s*[:\-\u2013]", page_text, re.MULTILINE)
+        fig_refs = defined or re.findall(r"FIG-\d+", page_text)
         is_technical = bool(fig_refs)
         default_fig_id = fig_refs[0] if is_technical else f"FIG-P{page_number:02d}"
 
@@ -235,30 +329,84 @@ class PDFExtractor:
 
         return para_chunks
 
-    def _handle_scanned_page(self, page: pymupdf.Page, page_number: int) -> ExtractedChunk:
-        """Handle a page with low text content via selective fallback."""
-        pix = page.get_pixmap(dpi=150)
-        png_bytes = pix.tobytes("png")
-        img_hash = hashlib.sha256(png_bytes).hexdigest()
-        element_id = f"P{page_number:02d}-OCR-01"
+    def _ocr_blocks(self, page: pymupdf.Page) -> list[tuple[str, list[float]]] | None:
+        """OCR text blocks (text, rect) of a page; None when Tesseract is unavailable."""
+        tessdata = find_tessdata()
+        if tessdata is None:
+            return None
+        textpage = page.get_textpage_ocr(
+            language=self.ocr_languages, dpi=self.ocr_dpi, full=True, tessdata=tessdata
+        )
+        blocks: list[tuple[str, list[float]]] = []
+        for block in page.get_text("blocks", textpage=textpage):
+            if len(block) < 7 or block[6] != 0:
+                continue
+            text = " ".join(str(block[4]).split())
+            if len(text) >= MIN_OCR_BLOCK_CHARS:
+                blocks.append((text, [float(v) for v in block[:4]]))
+        return blocks
 
+    def _handle_scanned_page(self, page: pymupdf.Page, page_number: int) -> list[ExtractedChunk]:
+        """OCR a scanned / low-text page into citable text blocks (P05-OCR-01, -02, ...).
+
+        The page image is attached to the first block so the scan can be displayed. Without
+        Tesseract, or when OCR finds no text, one flagged placeholder chunk is returned.
+        """
+        png_bytes = page.get_pixmap(dpi=150).tobytes("png")
         raw_text = page.get_text().strip()
+        base: dict[str, Any] = {"is_scanned": True, "raw_length": len(raw_text)}
+
+        try:
+            blocks = self._ocr_blocks(page)
+        except Exception:  # corrupt page image, missing language pack, ...
+            logger.exception("OCR failed on page %d", page_number)
+            blocks = []
+        if blocks:
+            return [
+                ExtractedChunk(
+                    element_id=f"P{page_number:02d}-OCR-{idx:02d}",
+                    element_type=ElementType.OCR_PAGE,
+                    page_number=page_number,
+                    content_text=text,
+                    structured_data={
+                        **base,
+                        "ocr_status": "ok",
+                        "ocr_engine": "tesseract",
+                        "ocr_languages": self.ocr_languages,
+                        "block_rect": rect,
+                    },
+                    content_hash_sha256=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    image_bytes=png_bytes if idx == 1 else None,
+                    image_format="png" if idx == 1 else None,
+                )
+                for idx, (text, rect) in enumerate(blocks, start=1)
+            ]
+
+        if blocks is None:
+            logger.warning(
+                "Page %d looks scanned but Tesseract is not installed: text not extracted",
+                page_number,
+            )
         text_content = (
             f"[SCANNED_PAGE] {raw_text}"
             if raw_text
             else f"[UNREADABLE_SCANNED_PAGE] Page {page_number}"
         )
-
-        return ExtractedChunk(
-            element_id=element_id,
-            element_type=ElementType.OCR_PAGE,
-            page_number=page_number,
-            content_text=text_content,
-            structured_data={"is_scanned": True, "raw_length": len(raw_text)},
-            content_hash_sha256=img_hash,
-            image_bytes=png_bytes,
-            image_format="png",
-        )
+        return [
+            ExtractedChunk(
+                element_id=f"P{page_number:02d}-OCR-01",
+                element_type=ElementType.OCR_PAGE,
+                page_number=page_number,
+                content_text=text_content,
+                structured_data={
+                    **base,
+                    "ocr_status": "unavailable" if blocks is None else "no_text",
+                },
+                content_hash_sha256=hashlib.sha256(png_bytes).hexdigest(),
+                image_bytes=png_bytes,
+                image_format="png",
+            )
+        ]
 
     def _convert_to_png(self, img_bytes: bytes) -> bytes:
         """Convert arbitrary image bytes into normalized PNG bytes."""

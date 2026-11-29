@@ -1,0 +1,23 @@
+"""Process-wide SQLAlchemy engine registry (one connection pool per DSN)."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from typing import TYPE_CHECKING
+
+from sqlalchemy import create_engine
+
+if TYPE_CHECKING:
+    from sqlalchemy.engine import Engine
+
+    from maintidoc.config import Settings
+
+
+@lru_cache(maxsize=4)
+def _engine_for(dsn: str) -> Engine:
+    return create_engine(dsn, pool_pre_ping=True, pool_size=5, max_overflow=5)
+
+
+def get_engine(settings: Settings) -> Engine:
+    """Return the shared engine for these settings; adapters must not create their own pools."""
+    return _engine_for(settings.postgres_dsn)

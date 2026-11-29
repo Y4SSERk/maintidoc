@@ -64,7 +64,7 @@ def _make_element(elem_id: str, match_type: MatchType) -> RetrievedElement:
         element_type=ElementType.FIGURE
         if match_type == MatchType.VISUAL
         else ElementType.TEXT_PARA,
-        content_text=f"Content for {elem_id}",
+        content_text=f"Content for {elem_id} about alert AL-01",
         content_hash_sha256=f"hash-{elem_id}",
         score=0.9,
         match_type=match_type,
@@ -75,10 +75,12 @@ def _make_element(elem_id: str, match_type: MatchType) -> RetrievedElement:
 def _build_mock_retrieval_service() -> RetrievalService:
     pg = MagicMock()
     rev_id = UUID("410a4548-111a-40b0-abaa-377d3eceb0e2")
-    pg.get_active_revision.return_value = {"id": rev_id, "revision": "1.1"}
+    pg.get_active_revisions.return_value = {
+        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+    }
     pg.search_lexical.return_value = [_make_element("TXT-01", MatchType.FTS)]
     pg.search_exact_identifiers.return_value = []
-    pg.revalidate_elements.side_effect = lambda candidates, **_: candidates
+    pg.revalidate_elements.side_effect = lambda candidates, *_a, **_k: candidates
 
     qdrant = MagicMock()
     qdrant.search_text.return_value = [_make_element("TXT-02", MatchType.DENSE_TEXT)]
@@ -122,7 +124,7 @@ def test_retrieval_and_orchestrator_text_only_image_only_and_combined() -> None:
         approval_manager=MagicMock(),
         model_client=model_client,
     )
-    res_text = orch_text.run(query="Alert AL-01", images=None)
+    res_text = orch_text.run(query="Alert AL-01", images=None, access_groups=["technicians"])
     assert res_text["retrieved_evidence"]
     svc_text.embedder.embed_image.assert_not_called()  # type: ignore[attr-defined]
 
@@ -138,7 +140,7 @@ def test_retrieval_and_orchestrator_text_only_image_only_and_combined() -> None:
         approval_manager=MagicMock(),
         model_client=model_client_img,
     )
-    res_img = orch_img.run(query="", images=[img_bytes])
+    res_img = orch_img.run(query="", images=[img_bytes], access_groups=["technicians"])
     svc_img.embedder.embed_image.assert_called_once_with([img_bytes])  # type: ignore[attr-defined]
     svc_img.reranker.rerank.assert_not_called()  # type: ignore[attr-defined]
     assert any(el.element_id == "FIG-01" for el in res_img["retrieved_evidence"])
@@ -155,7 +157,9 @@ def test_retrieval_and_orchestrator_text_only_image_only_and_combined() -> None:
         approval_manager=MagicMock(),
         model_client=model_client_combo,
     )
-    res_combo = orch_combo.run(query="Check diagram for AL-01", images=[img_bytes])
+    res_combo = orch_combo.run(
+        query="Check diagram for AL-01", images=[img_bytes], access_groups=["technicians"]
+    )
     svc_combo.embedder.embed_image.assert_called_once_with([img_bytes])  # type: ignore[attr-defined]
     svc_combo.reranker.rerank.assert_called_once()  # type: ignore[attr-defined]
     returned_ids = {el.element_id for el in res_combo["retrieved_evidence"]}

@@ -135,6 +135,7 @@ class TestIntegratedWorkflowSteps1To4:
             user_id=SEEDED_TECH_ID,
             access_groups=["technicians"],
             equipment_id=SEEDED_EQUIPMENT_ID,
+            equipment_permissions=["read", "ticket_create"],
         )
         assert state3["is_blocked"] is False
         assert state3.get("pending_approval") is not None
@@ -144,9 +145,9 @@ class TestIntegratedWorkflowSteps1To4:
         title = pending["title"]
         description = pending["description"]
 
-        assert len(token) == 64  # HMAC-SHA256 hex digest
+        assert len(token) >= 40  # random single-use token (only its HMAC is stored)
         assert UUID(approval_id) is not None
-        assert "Token d'approbation HMAC" in state3["final_response"]
+        assert "Aucun ticket n'a été créé" in state3["final_response"]
 
         # -------------------------------------------------------------------
         # Step 8: Create ticket exactly once via MCP with the HMAC approval token
@@ -299,7 +300,7 @@ class TestEssentialFailureCases:
 
         revalidated = retrieval_svc.postgres.revalidate_elements(
             candidates=[stale_candidate],
-            active_revision_id=active_rev_id,
+            active_revision_ids=active_rev_id,
             authorized_access_groups=["technicians", "default"],
         )
         assert len(revalidated) == 0, "Superseded/fake revision must be rejected by PostgreSQL"

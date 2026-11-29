@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from datetime import datetime
 from enum import StrEnum
 from typing import Any
 from uuid import UUID
@@ -17,64 +16,6 @@ class ElementType(StrEnum):
     TABLE_ROW = "table_row"
     FIGURE = "figure"
     OCR_PAGE = "ocr_page"
-
-
-class RevisionStatus(StrEnum):
-    """Lifecycle status of a document revision."""
-
-    DRAFT = "draft"
-    ACTIVE = "active"
-    SUPERSEDED = "superseded"
-    FAILED = "failed"
-    FAILED_ABANDONED = "failed_abandoned"
-
-
-class Document(BaseModel):
-    """Document entity representing an indexed technical manual or spec."""
-
-    document_id: str = Field(description="Unique document code, e.g. SAN-MAN-001")
-    title: str = Field(description="Human-readable title")
-    document_type: str = Field(description="Type: manual, procedure, spec", default="manual")
-    equipment_family: str = Field(description="Equipment family, e.g. SAN-LAB-2000")
-    access_groups: list[str] = Field(
-        default_factory=lambda: ["default", "technicians", "supervisors"]
-    )
-    active_revision_id: UUID | None = Field(
-        default=None, description="Authoritative active revision UUID"
-    )
-    created_at: datetime | None = None
-    updated_at: datetime | None = None
-
-
-class DocumentRevision(BaseModel):
-    """A specific version or revision of a document."""
-
-    id: UUID
-    document_id: str
-    revision: str = Field(description="Semantic revision string, e.g. 1.0, 1.1")
-    status: RevisionStatus = RevisionStatus.DRAFT
-    file_hash_sha256: str = Field(description="SHA-256 hash of source PDF file")
-    minio_pdf_key: str | None = None
-    validation_report: dict[str, Any] | None = None
-    ingested_at: datetime | None = None
-    activated_at: datetime | None = None
-
-
-class Element(BaseModel):
-    """An individual indexed element (paragraph, table row, figure, or OCR page)."""
-
-    id: UUID
-    revision_id: UUID
-    element_id: str = Field(description="Human-readable reference ID, e.g. P05-TAB01-R02, FIG-04")
-    element_type: ElementType
-    page_number: int
-    content_text: str | None = None
-    structured_data: dict[str, Any] | None = None
-    content_hash_sha256: str
-    minio_asset_key: str | None = None
-    qdrant_point_id: UUID | None = None
-    access_groups: list[str] = Field(default_factory=lambda: ["default"])
-    equipment_type: str | None = None
 
 
 class ExtractedChunk(BaseModel):

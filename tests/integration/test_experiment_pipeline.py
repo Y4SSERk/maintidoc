@@ -1,16 +1,18 @@
-"""Integration tests for M4 - triplet generation from real corpus and MLflow logging."""
+"""Reranker experiment pipeline on the real corpus: triplets, ablation, MLflow logging."""
 
 from __future__ import annotations
 
-import os
 import uuid
 from typing import Any
 
 import pytest
 
-from maintidoc.experiment.ablation import DevAblationRunner, MLflowExperimentLogger
-from maintidoc.experiment.fine_tuning import DevFineTuner
-from maintidoc.experiment.triplet_generator import TripletGenerator, _page_to_split
+from maintidoc.experiment.ablation import AblationRunner, MLflowExperimentLogger
+from maintidoc.experiment.triplet_generator import (
+    SAN_MAN_001_SPLITS,
+    TripletGenerator,
+    _page_to_split,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -62,7 +64,7 @@ class TestM4TripletFromCorpus:
         assert len(elements) >= 50, f"Expected at least 50 elements, got {len(elements)}"
 
         # Generate triplets
-        gen = TripletGenerator(seed=42)
+        gen = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS)
         dataset = gen.generate(elements, triplets_per_element=3)
 
         # Verify non-trivial output
@@ -83,55 +85,48 @@ class TestM4TripletFromCorpus:
                 assert pos_split == split_name
                 assert neg_split == split_name
 
-    def test_full_m4_pipeline_dev_profile(self, settings, pg_engine, tmp_path):
-        """Execute the complete M4 pipeline: triplets -> fine-tuning -> ablation."""
+    def test_full_experiment_pipeline_dev_profile(self, settings, pg_engine, tmp_path):
+        """Run the experiment pipeline: triplets -> real-pipeline ablation."""
         elements = _fetch_san_elements(pg_engine)
 
         # Generate triplets
-        dataset = TripletGenerator(seed=42).generate(elements, triplets_per_element=3)
+        dataset = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS).generate(
+            elements, triplets_per_element=3
+        )
         assert dataset.total > 0
 
-        # Dev fine-tuning
-        tuner = DevFineTuner(output_dir=str(tmp_path / "test-m4-pipeline"))
-        ft_result = tuner.train(dataset, epochs=3)
-        assert ft_result.best_val_loss < 0.70
-        assert len(ft_result.metrics_history) == 3
-
-        # Ablation
-        runner = DevAblationRunner(settings=settings)
+        # Real-pipeline ablation (dev: no fine-tuned checkpoint -> condition skipped, reported)
+        runner = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none"))
         report = runner.run(dataset)
-        assert len(report.results) == 3
-        assert report.best_condition != ""
+        assert {r.condition for r in report.results} == {"no_reranker", "pretrained_reranker"}
+        assert "finetuned_reranker" in report.metadata["conditions_skipped"]
+        for r in report.results:
+            assert 0.0 <= r.mrr_at_10 <= 1.0
+            assert r.num_queries == len(dataset.test)
 
+    @pytest.mark.mlflow
     def test_mlflow_experiment_logging(self, settings, pg_engine, tmp_path):
-        """Log a complete M4 experiment to MLflow and verify the run exists."""
+        """Log a complete experiment to MLflow and verify the run exists."""
         import mlflow
 
         elements = _fetch_san_elements(pg_engine)
-        dataset = TripletGenerator(seed=42).generate(elements, triplets_per_element=2)
-        ft_result = DevFineTuner(output_dir=str(tmp_path / "test-mlflow-m4")).train(
-            dataset, epochs=2
+        dataset = TripletGenerator(seed=42, split_definitions=SAN_MAN_001_SPLITS).generate(
+            elements, triplets_per_element=2
         )
-        report = DevAblationRunner(settings=settings).run(dataset)
+        report = AblationRunner(settings=settings, checkpoint_path=str(tmp_path / "none")).run(
+            dataset
+        )
 
         # Log to MLflow
         logger = MLflowExperimentLogger(settings=settings)
         exp_name = f"_test_m4_{uuid.uuid4().hex[:8]}"
-
-        minio_url = f"http://{settings.minio_endpoint}"
-        os.environ["AWS_ACCESS_KEY_ID"] = settings.minio_access_key
-        os.environ["AWS_SECRET_ACCESS_KEY"] = settings.minio_secret_key
-        os.environ["MLFLOW_S3_ENDPOINT_URL"] = minio_url
-        os.environ["AWS_ENDPOINT_URL"] = minio_url
-        os.environ["AWS_ENDPOINT_URL_S3"] = minio_url
-        os.environ["AWS_DEFAULT_REGION"] = "us-east-1"
 
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
 
         try:
             run_id = logger.log_experiment(
                 dataset=dataset,
-                fine_tuning_result=ft_result.to_dict(),
+                fine_tuning_result=None,
                 ablation_report=report,
                 experiment_name=exp_name,
             )

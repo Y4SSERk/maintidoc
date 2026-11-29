@@ -1,12 +1,19 @@
-"""Unit tests for new M4 components: TargetFineTuner, FineTunedRerankerService,
-TargetAblationRunner (mocked), and get_ablation_runner factory."""
+"""Reranker experiment components: fine-tuned reranker loading, factories, fine-tuner, results."""
 
 from __future__ import annotations
 
+import importlib.util
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
+
+# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
+requires_ml = pytest.mark.skipif(
+    importlib.util.find_spec("sentence_transformers") is None
+    or importlib.util.find_spec("torch") is None,
+    reason="needs the `ml` extra (sentence-transformers, torch)",
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -108,6 +115,7 @@ class TestFineTunedRerankerService:
         assert isinstance(svc.delegate, SentenceTransformerRerankerService)
         assert svc.delegate.model_name_or_path == "BAAI/bge-reranker-v2-m3"
 
+    @requires_ml
     def test_loads_from_existing_path(self, tmp_path: Path) -> None:
         """When the checkpoint directory exists and is non-empty, it is loaded."""
         from maintidoc.retrieval.reranker import (
@@ -129,6 +137,7 @@ class TestFineTunedRerankerService:
         assert isinstance(delegate, SentenceTransformerRerankerService)
         assert delegate.model_name_or_path == str(ckpt_dir)
 
+    @requires_ml
     def test_fallback_on_load_error(self, tmp_path: Path) -> None:
         """If CrossEncoder init raises, falls back to pretrained."""
         from maintidoc.retrieval.reranker import (
@@ -275,33 +284,13 @@ class TestTargetFineTunerMocked:
 
 
 class TestGetAblationRunnerFactory:
-    def test_dev_profile_returns_dev_runner(self) -> None:
-        from unittest.mock import MagicMock
+    def test_single_real_runner_for_every_profile(self) -> None:
+        from maintidoc.config import Profile, Settings
+        from maintidoc.experiment.ablation import AblationRunner, get_ablation_runner
 
-        from maintidoc.experiment.ablation import DevAblationRunner, get_ablation_runner
-
-        mock_settings = MagicMock()
-        mock_settings.maintidoc_profile.value = "dev"
-
-        from maintidoc.config import Profile
-
-        mock_settings.maintidoc_profile = Profile.DEV
-
-        runner = get_ablation_runner(settings=mock_settings)
-        assert isinstance(runner, DevAblationRunner)
-
-    def test_target_profile_returns_target_runner(self) -> None:
-        from unittest.mock import MagicMock
-
-        from maintidoc.experiment.ablation import TargetAblationRunner, get_ablation_runner
-
-        mock_settings = MagicMock()
-        from maintidoc.config import Profile
-
-        mock_settings.maintidoc_profile = Profile.TARGET
-
-        runner = get_ablation_runner(settings=mock_settings)
-        assert isinstance(runner, TargetAblationRunner)
+        runner = get_ablation_runner(settings=Settings(maintidoc_profile=Profile.DEV))
+        assert isinstance(runner, AblationRunner)
+        assert runner.access_groups == ["default", "technicians", "supervisors"]
 
 
 # ---------------------------------------------------------------------------

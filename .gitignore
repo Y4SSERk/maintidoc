@@ -222,6 +222,9 @@ __marimo__/
 # Streamlit
 .streamlit/secrets.toml
 
+# Local AI-assistant / desktop-app configuration (personal, not project files)
+.claude/
+
 
 # =============================================================================
 # MaintiDoc-specific ignores
@@ -250,3 +253,9 @@ minio-data/
 # OS
 Thumbs.db
 .DS_Store
+
+# MLflow default local store (created when no tracking server is configured)
+mlflow.db
+
+# Fine-tuned model checkpoints (large, reproducible with `maintidoc finetune-reranker`)
+models/

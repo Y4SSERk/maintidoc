@@ -9,7 +9,7 @@ from __future__ import annotations
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import create_engine, pool
+from sqlalchemy import create_engine, pool, text
 
 # ---------------------------------------------------------------------------
 # Alembic Config object — provides access to values in alembic.ini
@@ -66,6 +66,9 @@ def run_migrations_online() -> None:
         context.configure(connection=connection, target_metadata=target_metadata)
 
         with context.begin_transaction():
+            # Serialize concurrent `alembic upgrade` runs (e.g. several API replicas starting at
+            # once); the lock is released automatically at transaction end.
+            connection.execute(text("SELECT pg_advisory_xact_lock(7261100)"))
             context.run_migrations()
 
 

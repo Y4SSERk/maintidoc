@@ -67,19 +67,19 @@ class TestPostgresConnectivity:
                     "INSERT INTO audit_log (action, resource_type, resource_id) "
                     "VALUES (:action, :rtype, :rid)"
                 ),
-                {"action": "test_connectivity", "rtype": "test", "rid": "m0-check"},
+                {"action": "test_connectivity", "rtype": "test", "rid": "connectivity-check"},
             )
             conn.commit()
 
             result = conn.execute(
-                text("SELECT action FROM audit_log WHERE resource_id = 'm0-check'")
+                text("SELECT action FROM audit_log WHERE resource_id = 'connectivity-check'")
             )
             row = result.fetchone()
             assert row is not None
             assert row[0] == "test_connectivity"
 
             # Cleanup
-            conn.execute(text("DELETE FROM audit_log WHERE resource_id = 'm0-check'"))
+            conn.execute(text("DELETE FROM audit_log WHERE resource_id = 'connectivity-check'"))
             conn.commit()
 
     def test_all_tables_exist(self, pg_engine):
@@ -118,7 +118,7 @@ class TestPostgresConnectivity:
 class TestQdrantConnectivity:
     """Verify Qdrant is reachable and can manage collections."""
 
-    COLLECTION = "_maintidoc_m0_test"
+    COLLECTION = "_test_m0_test"
 
     def test_create_collection_and_upsert(self, qdrant_client):
         """Can create a collection, upsert a vector, and search."""
@@ -158,7 +158,7 @@ class TestQdrantConnectivity:
 class TestMinIOConnectivity:
     """Verify MinIO/Silo is reachable and can store/retrieve objects."""
 
-    BUCKET = "maintidoc-m0-test"
+    BUCKET = "maintidoc-connectivity-test"
 
     def test_bucket_and_object_operations(self, minio_client):
         """Can create bucket, upload object, download, and cleanup."""
@@ -174,7 +174,7 @@ class TestMinIOConnectivity:
         assert minio_client.bucket_exists(self.BUCKET)
 
         # Upload a test object
-        test_data = b"MaintiDoc M0 connectivity test"
+        test_data = b"MaintiDoc connectivity test"
         minio_client.put_object(
             self.BUCKET,
             "test/connectivity.txt",
@@ -192,7 +192,7 @@ class TestMinIOConnectivity:
 
         # Generate presigned URL (verifies the signing mechanism works)
         url = minio_client.presigned_get_object(self.BUCKET, "test/connectivity.txt")
-        assert "maintidoc-m0-test" in url
+        assert "maintidoc-connectivity-test" in url
 
         # Cleanup
         minio_client.remove_object(self.BUCKET, "test/connectivity.txt")
@@ -202,6 +202,7 @@ class TestMinIOConnectivity:
 # ---- MLflow ----
 
 
+@pytest.mark.mlflow
 class TestMLflowConnectivity:
     """Verify MLflow tracking server is reachable and supports metrics & artifact upload/download."""
 
@@ -211,19 +212,19 @@ class TestMLflowConnectivity:
 
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
 
-        experiment_name = f"_maintidoc_m0_conn_{uuid.uuid4().hex[:8]}"
+        experiment_name = f"_test_m0_conn_{uuid.uuid4().hex[:8]}"
 
         experiment_id = mlflow.create_experiment(experiment_name)
         assert experiment_id is not None
 
-        with mlflow.start_run(experiment_id=experiment_id, run_name="m0-connectivity"):
+        with mlflow.start_run(experiment_id=experiment_id, run_name="connectivity-check"):
             mlflow.log_metric("test_metric", 1.0)
-            mlflow.log_param("milestone", "M0")
+            mlflow.log_param("check", "connectivity")
 
         # Verify the run was logged
         runs = mlflow.search_runs(experiment_ids=[experiment_id])
         assert len(runs) == 1
-        assert runs.iloc[0]["params.milestone"] == "M0"
+        assert runs.iloc[0]["params.check"] == "connectivity"
 
         # Cleanup
         mlflow.delete_experiment(experiment_id)
@@ -244,12 +245,12 @@ class TestMLflowConnectivity:
 
         mlflow.set_tracking_uri(settings.mlflow_tracking_uri)
 
-        experiment_name = f"_maintidoc_m0_art_{uuid.uuid4().hex[:8]}"
+        experiment_name = f"_test_m0_art_{uuid.uuid4().hex[:8]}"
 
         experiment_id = mlflow.create_experiment(experiment_name)
 
         # Create a local artifact file
-        artifact_content = b"MaintiDoc M0 MLflow artifact content - verified S3 roundtrip"
+        artifact_content = b"MaintiDoc MLflow artifact content - verified S3 roundtrip"
         local_file = tmp_path / "model_benchmark.txt"
         local_file.write_bytes(artifact_content)
 

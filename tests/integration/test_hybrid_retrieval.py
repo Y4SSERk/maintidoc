@@ -1,4 +1,4 @@
-"""Integration tests for M2 Increment 2: Hybrid Multimodal Retrieval, RRF, Reranking & Citations."""
+"""Hybrid multimodal retrieval end to end: fusion (RRF), reranking, context and citations."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from maintidoc.storage.postgres import PostgresStorageAdapter
 pytestmark = pytest.mark.integration
 
 
-class TestHybridRetrievalIncrement2:
+class TestHybridRetrieval:
     """End-to-end integration tests for hybrid retrieval, RRF, reranking, and citation verification."""
 
     def test_search_hybrid_end_to_end_on_alarm_code(self, settings, pg_engine):
@@ -92,7 +92,8 @@ class TestHybridRetrievalIncrement2:
         assert context_str.startswith("[UNTRUSTED_DOCUMENT_DATA]")
         assert context_str.endswith("[/UNTRUSTED_DOCUMENT_DATA]")
         assert "=== EVIDENCE #1 ===" in context_str
-        assert "CITATION: [DOC: SAN-MAN-001 REV: 1.1 PAGE:" in context_str
+        assert "CITE_AS: [1]" in context_str
+        assert "DOCUMENT: SAN-MAN-001 (Revision 1.1)" in context_str
         assert results[0].element_id in context_str
 
     def test_verify_citations_against_database(self, settings, pg_engine):

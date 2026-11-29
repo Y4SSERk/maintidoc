@@ -27,11 +27,9 @@ def _build_mock_services(
     """Helper to build mock services dictionary for UI health check tests."""
     mock_postgres = MagicMock()
     if postgres_ok:
-        mock_postgres.get_active_revision.return_value = {"revision": "1.1"}
+        mock_postgres.engine.connect.return_value = MagicMock()
     else:
-        mock_postgres.get_active_revision.side_effect = RuntimeError(
-            "PostgreSQL connection refused"
-        )
+        mock_postgres.engine.connect.side_effect = RuntimeError("PostgreSQL connection refused")
 
     mock_qdrant = MagicMock()
     if qdrant_ok:
