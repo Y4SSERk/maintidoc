@@ -53,7 +53,7 @@ jobs:
       - name: Tesseract OCR
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends tesseract-ocr tesseract-ocr-fra tesseract-ocr-eng
       - name: Cache model weights (keyed on the pinned revisions)
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/huggingface
           key: hf-${{ hashFiles('src/maintidoc/config.py') }}
