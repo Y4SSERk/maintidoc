@@ -2,18 +2,10 @@
 
 from __future__ import annotations
 
-import importlib.util
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock, patch
 
 import pytest
-
-# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
-requires_ml = pytest.mark.skipif(
-    importlib.util.find_spec("sentence_transformers") is None
-    or importlib.util.find_spec("torch") is None,
-    reason="needs the `ml` extra (sentence-transformers, torch)",
-)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -115,7 +107,6 @@ class TestFineTunedRerankerService:
         assert isinstance(svc.delegate, SentenceTransformerRerankerService)
         assert svc.delegate.model_name_or_path == "BAAI/bge-reranker-v2-m3"
 
-    @requires_ml
     def test_loads_from_existing_path(self, tmp_path: Path) -> None:
         """When the checkpoint directory exists and is non-empty, it is loaded."""
         from maintidoc.retrieval.reranker import (
@@ -137,7 +128,6 @@ class TestFineTunedRerankerService:
         assert isinstance(delegate, SentenceTransformerRerankerService)
         assert delegate.model_name_or_path == str(ckpt_dir)
 
-    @requires_ml
     def test_fallback_on_load_error(self, tmp_path: Path) -> None:
         """If CrossEncoder init raises, falls back to pretrained."""
         from maintidoc.retrieval.reranker import (
@@ -162,12 +152,6 @@ class TestFineTunedRerankerService:
         assert isinstance(delegate, SentenceTransformerRerankerService)
         assert delegate.model_name_or_path == "BAAI/bge-reranker-v2-m3"
 
-    def test_profile_name_is_finetuned(self, tmp_path: Path) -> None:
-        from maintidoc.retrieval.reranker import FineTunedRerankerService
-
-        svc = FineTunedRerankerService(checkpoint_path=str(tmp_path / "x"))
-        assert svc.profile_name == "finetuned"
-
     def test_rerank_delegates(self, tmp_path: Path) -> None:
         """rerank() calls through to delegate.rerank()."""
         from maintidoc.retrieval.reranker import FineTunedRerankerService
@@ -187,48 +171,40 @@ class TestFineTunedRerankerService:
 
 
 class TestGetRerankerServiceFactory:
-    def test_dev_profile_returns_fast_dev(self) -> None:
-        from maintidoc.retrieval.reranker import FastDevRerankerService, get_reranker_service
-
-        svc = get_reranker_service(prefer_dev=True)
-        assert isinstance(svc, FastDevRerankerService)
-
-    def test_target_profile_no_checkpoint_returns_pretrained(self) -> None:
+    def test_no_checkpoint_returns_pretrained(self) -> None:
         from maintidoc.retrieval.reranker import (
             SentenceTransformerRerankerService,
             get_reranker_service,
         )
 
-        svc = get_reranker_service(prefer_dev=False)
+        svc = get_reranker_service(MagicMock(reranker_model="m", finetuned_reranker_path="none"))
         assert isinstance(svc, SentenceTransformerRerankerService)
 
-    def test_target_profile_with_checkpoint_returns_finetuned(self, tmp_path: Path) -> None:
+    def test_checkpoint_returns_finetuned(self, tmp_path: Path) -> None:
         from maintidoc.retrieval.reranker import FineTunedRerankerService, get_reranker_service
 
-        svc = get_reranker_service(prefer_dev=False, checkpoint_path=str(tmp_path))
+        svc = get_reranker_service(MagicMock(reranker_model="m"), checkpoint_path=str(tmp_path))
         assert isinstance(svc, FineTunedRerankerService)
         assert svc.checkpoint_path == str(tmp_path)
 
 
 # ---------------------------------------------------------------------------
-# TargetFineTuner — interface and metadata contract (mocked CrossEncoder)
+# RerankerFineTuner — interface and metadata contract (mocked CrossEncoder)
 # ---------------------------------------------------------------------------
 
 
-class TestTargetFineTunerMocked:
-    """Test TargetFineTuner contract without downloading a real model."""
+class TestRerankerFineTunerMocked:
+    """Test RerankerFineTuner contract without downloading a real model."""
 
     def test_produces_training_metadata_json(self, tmp_path: Path) -> None:
         """training_metadata.json must include key fields with correct values."""
         import json as _json
 
-        # Build the metadata directly (mirrors what TargetFineTuner.train writes)
+        # Build the metadata directly (mirrors what RerankerFineTuner.train writes)
         output_path = tmp_path / "ckpt"
         output_path.mkdir(parents=True, exist_ok=True)
         meta = {
             "base_model": "BAAI/bge-reranker-v2-m3",
-            "profile": "target",
-            "simulated": False,
             "seed": 42,
             "device": "cpu",
             "epochs": 2,
@@ -242,8 +218,6 @@ class TestTargetFineTunerMocked:
         (output_path / "training_metadata.json").write_text(_json.dumps(meta), encoding="utf-8")
 
         saved = _json.loads((output_path / "training_metadata.json").read_text(encoding="utf-8"))
-        assert saved["simulated"] is False
-        assert saved["profile"] == "target"
         assert saved["seed"] == 42
         assert "best_val_score" in saved
 
@@ -253,7 +227,6 @@ class TestTargetFineTunerMocked:
 
         result = FineTuningResult(
             model_name="BAAI/bge-reranker-v2-m3",
-            profile="target",
             num_train_triplets=100,
             num_val_triplets=20,
             epochs=2,
@@ -267,7 +240,6 @@ class TestTargetFineTunerMocked:
         assert result.best_val_loss == 0.42
         assert len(result.metrics_history) == 2
         d = result.to_dict()
-        assert d["profile"] == "target"
         assert d["output_path"] == str(tmp_path)
 
     def test_device_detection_returns_cpu(self) -> None:
@@ -276,21 +248,6 @@ class TestTargetFineTunerMocked:
 
         device = _detect_device()
         assert device in {"cpu", "cuda"}  # either is valid; in CI expect 'cpu'
-
-
-# ---------------------------------------------------------------------------
-# get_ablation_runner factory
-# ---------------------------------------------------------------------------
-
-
-class TestGetAblationRunnerFactory:
-    def test_single_real_runner_for_every_profile(self) -> None:
-        from maintidoc.config import Profile, Settings
-        from maintidoc.experiment.ablation import AblationRunner, get_ablation_runner
-
-        runner = get_ablation_runner(settings=Settings(maintidoc_profile=Profile.DEV))
-        assert isinstance(runner, AblationRunner)
-        assert runner.access_groups == ["default", "technicians", "supervisors"]
 
 
 # ---------------------------------------------------------------------------

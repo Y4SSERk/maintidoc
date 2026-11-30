@@ -51,7 +51,7 @@ def test_validate_uploaded_images_rejects_invalid_extension_size_and_corrupt() -
     assert len(errors) == 4
     assert "Unsupported file type" in errors[0]
     assert "empty" in errors[1]
-    assert "10 MB" in errors[2]
+    assert "8 MB" in errors[2]  # the API's per-image limit
     assert "Invalid or corrupted" in errors[3]
 
 
@@ -76,7 +76,7 @@ def _build_mock_retrieval_service() -> RetrievalService:
     pg = MagicMock()
     rev_id = UUID("410a4548-111a-40b0-abaa-377d3eceb0e2")
     pg.get_active_revisions.return_value = {
-        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_model": "test|models"}
     }
     pg.search_lexical.return_value = [_make_element("TXT-01", MatchType.FTS)]
     pg.search_exact_identifiers.return_value = []
@@ -85,10 +85,9 @@ def _build_mock_retrieval_service() -> RetrievalService:
     qdrant = MagicMock()
     qdrant.search_text.return_value = [_make_element("TXT-02", MatchType.DENSE_TEXT)]
     qdrant.search_visual.return_value = [_make_element("FIG-01", MatchType.VISUAL)]
-    qdrant.get_collection_embedding_profiles.return_value = set()
 
     embedder = MagicMock()
-    embedder.profile_name = "dev"
+    embedder.model_id = "test|models"
     embedder.embed_text.return_value = [[0.1] * 1024]
     embedder.embed_text_for_visual.return_value = [[0.2] * 1024]
     embedder.embed_image.return_value = [[0.3] * 1024]

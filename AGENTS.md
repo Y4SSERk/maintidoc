@@ -11,7 +11,7 @@ This file documents conventions for AI coding assistants working on this reposit
 - **FastAPI** — the single authenticated HTTP boundary (`api/app.py`). Identity and access groups come from the session, never from the client.
 - **LangGraph** — workflow orchestration. Bounded state graphs; every loop is capped by the model-call budget and the query deadline.
 - **FastMCP** — MCP tool server (`uv run maintidoc mcp`). 3 tools only: `get_equipment_history`, `get_open_tickets`, `create_ticket`; callers authenticate with a session token.
-- **Dependencies** — keep the core install light; heavy stacks go in extras (`ml`, `ui`, `experiment`) and are imported lazily.
+- **Dependencies** — the runtime includes the model stack (models load lazily, on first use); the web UI (`ui`) and MLflow (`experiment`) are extras.
 
 ## Code Style
 
@@ -32,10 +32,12 @@ This file documents conventions for AI coding assistants working on this reposit
 
 ## Testing
 
-- `tests/unit/` — no external services; the DEV profile is forced by `tests/conftest.py`.
+- `tests/unit/` — no external services; `tests/conftest.py` injects the model test doubles of
+  `tests/doubles.py` (the application itself has a single runtime: the real models).
 - `tests/integration/` — requires Docker services running (< 30s).
 - Security tests (injection, tampering, auth bypass) live in `tests/unit/test_hardening.py` and `tests/integration/test_hardening_integration.py`.
-- `tests/smoke/` — end-to-end scenario validation.
+- `tests/smoke/` — end-to-end validation on the real models, Ollama and stores
+  (`MAINTIDOC_SMOKE_USE_ENV=1`).
 - Run all: `uv run pytest`
 - Run integration only: `uv run pytest tests/integration/ -v`
 

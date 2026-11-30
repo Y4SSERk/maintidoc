@@ -11,7 +11,6 @@ from uuid import uuid4
 
 import pytest
 
-from maintidoc.config import Profile
 from maintidoc.experiment.fine_tuning import FineTuningResult, _freeze_lower_layers
 from maintidoc.experiment.reranker_adaptation import run_reranker_adaptation
 from maintidoc.retrieval import reranker as reranker_mod
@@ -85,7 +84,6 @@ def _ablation(pretrained: float, finetuned: float) -> SimpleNamespace:
 @pytest.fixture
 def adaptation_env(tmp_path: Path) -> Iterator[tuple[Any, Path]]:
     settings = MagicMock(
-        maintidoc_profile=Profile.TARGET,
         reranker_model="base-model",
         finetuned_reranker_path=str(tmp_path / "models" / "reranker-finetuned"),
     )
@@ -97,12 +95,12 @@ def adaptation_env(tmp_path: Path) -> Iterator[tuple[Any, Path]]:
         out = Path(self.output_dir)
         out.mkdir(parents=True)
         (out / "config.json").write_text("{}")
-        return FineTuningResult("base-model", "target", 2, 1, 1, 2e-5, 0.1, 0.0, 1.0, str(out))
+        return FineTuningResult("base-model", 2, 1, 1, 2e-5, 0.1, 0.0, 1.0, str(out))
 
     with (
         patch("maintidoc.storage.postgres.PostgresStorageAdapter", return_value=pg),
         patch("maintidoc.experiment.triplet_generator.TripletGenerator") as gen,
-        patch("maintidoc.experiment.fine_tuning.TargetFineTuner.train", fake_train),
+        patch("maintidoc.experiment.fine_tuning.RerankerFineTuner.train", fake_train),
     ):
         gen.return_value.generate.return_value = dataset
         yield settings, Path(settings.finetuned_reranker_path)
@@ -125,14 +123,8 @@ def test_checkpoint_is_promoted_only_if_it_ranks_better(
     assert saved["promoted"] is promoted
 
 
-def test_adaptation_requires_target_profile() -> None:
-    with pytest.raises(RuntimeError, match="TARGET"):
-        run_reranker_adaptation("DOC-1", settings=MagicMock(maintidoc_profile=Profile.DEV))
-
-
 def test_promoted_checkpoint_replaces_the_pretrained_reranker(tmp_path: Path) -> None:
     settings = MagicMock(
-        maintidoc_profile=Profile.TARGET,
         reranker_model="base-model",
         finetuned_reranker_path=str(tmp_path / "ckpt"),
     )

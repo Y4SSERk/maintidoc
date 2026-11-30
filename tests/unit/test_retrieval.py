@@ -1,4 +1,4 @@
-"""Unit tests for M2 Increment 1 retrieval components."""
+"""Unit tests for retrieval components."""
 
 from __future__ import annotations
 
@@ -9,7 +9,7 @@ import pytest
 
 from maintidoc.domain.models import (
     ElementType,
-    EmbeddingProfileMismatchError,
+    EmbeddingModelMismatchError,
     MatchType,
     RetrievedElement,
 )
@@ -93,45 +93,31 @@ def test_qdrant_empty_access_groups_returns_empty():
     adapter.client.query_points.assert_not_called()
 
 
-def test_profile_mismatch_detection():
-    """RetrievalService detects and rejects mismatch between embedder and ingestion profile."""
+def test_model_mismatch_detection():
+    """RetrievalService rejects revisions embedded by other models than the query embedder."""
     mock_pg = MagicMock()
     mock_pg.get_active_revisions.return_value = {
-        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_model": "old|models"}
     }
-
-    mock_target_embedder = MagicMock()
-    mock_target_embedder.profile_name = "target"
-
     service = RetrievalService(
-        postgres=mock_pg,
-        embedder=mock_target_embedder,
+        postgres=mock_pg, embedder=MagicMock(model_id="BAAI/bge-m3|jinaai/jina-clip-v2")
     )
 
-    with pytest.raises(EmbeddingProfileMismatchError) as exc_info:
+    with pytest.raises(EmbeddingModelMismatchError) as exc_info:
         service.resolve_scope(["technicians"], ["SAN-MAN-001"])
 
-    assert "Embedding profile mismatch" in str(exc_info.value)
-    assert "target" in str(exc_info.value)
-    assert "dev" in str(exc_info.value)
+    assert "Embedding model mismatch" in str(exc_info.value)
+    assert "old|models" in str(exc_info.value)
 
 
-def test_profile_match_success():
-    """Matching embedder and ingestion profiles pass verification cleanly."""
+def test_model_match_success():
+    """Revisions embedded by the query embedder's models pass verification cleanly."""
     mock_pg = MagicMock()
     mock_pg.get_active_revisions.return_value = {
-        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+        uuid4(): {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_model": "m|v"}
     }
-
-    mock_dev_embedder = MagicMock()
-    mock_dev_embedder.profile_name = "dev"
-
-    service = RetrievalService(
-        postgres=mock_pg,
-        embedder=mock_dev_embedder,
-    )
-    # Does not raise
-    service.resolve_scope(["technicians"], ["SAN-MAN-001"])
+    service = RetrievalService(postgres=mock_pg, embedder=MagicMock(model_id="m|v"))
+    service.resolve_scope(["technicians"], ["SAN-MAN-001"])  # does not raise
 
 
 def test_revalidate_elements_filtering():

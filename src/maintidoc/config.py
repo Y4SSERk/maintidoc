@@ -1,24 +1,16 @@
 """MaintiDoc configuration management via pydantic-settings.
 
-Loads settings from environment variables and .env file.
-Supports dual profiles: 'dev' (laptop) and 'target' (GPU server).
+Loads settings from environment variables and the .env file. Secrets have no defaults: the
+application refuses to start without them, or with placeholder / weak values.
 """
 
 from __future__ import annotations
 
-from enum import StrEnum
 from functools import cached_property
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.engine import URL
-
-
-class Profile(StrEnum):
-    """Deployment profile."""
-
-    DEV = "dev"
-    TARGET = "target"
 
 
 class Settings(BaseSettings):
@@ -31,46 +23,60 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    # --- Profile ---
-    maintidoc_profile: Profile = Profile.DEV
-
     # --- PostgreSQL ---
     # 127.0.0.1, not "localhost": services listen on IPv4 loopback only, and resolving
     # "localhost" to IPv6 ::1 first costs ~2 s per new connection on Windows.
     postgres_host: str = "127.0.0.1"
     postgres_port: int = 5432
     postgres_user: str = "maintidoc"
-    postgres_password: str = Field(default="changeme_pg", repr=False)
+    postgres_password: str = Field(repr=False)
     postgres_db: str = "maintidoc"
 
     # --- Qdrant ---
     qdrant_host: str = "127.0.0.1"
     qdrant_port: int = 6333
-    qdrant_api_key: str = Field(default="changeme_qdrant", repr=False)
+    qdrant_api_key: str = Field(repr=False)
     # Prefix for collection names; the test suite uses "test_" so it never touches real vectors.
     qdrant_collection_prefix: str = ""
 
     # --- MinIO ---
     minio_endpoint: str = "127.0.0.1:9000"
     minio_access_key: str = "maintidoc"
-    minio_secret_key: str = Field(default="changeme_minio", repr=False)
+    minio_secret_key: str = Field(repr=False)
     minio_secure: bool = False
     minio_bucket: str = "maintidoc-documents"
 
     # --- MLflow ---
     mlflow_tracking_uri: str = "http://127.0.0.1:5000"
 
-    # --- Ollama ---
-    # Base URL is shared across profiles; model name is profile-specific.
+    # --- Ollama (generation) ---
     ollama_base_url: str = "http://localhost:11434"
-    # Production LLM model name served by Ollama for the TARGET profile.
-    # Override with e.g. OLLAMA_MODEL=llama3.1:70b in the production environment.
+    # Override with a larger model on a GPU server, e.g. OLLAMA_MODEL=llama3.1:8b.
     ollama_model: str = "llama3.2"
+    # How long Ollama keeps the model in memory after a call. Ollama's own default (5 min)
+    # makes the next question after a pause reload the weights first.
+    ollama_keep_alive: str = "30m"
+    # Default context window (tokens). MaintiDoc prompts are ~700-1300 tokens; a call whose
+    # prompt would not fit gets a larger window automatically (never a truncated prompt).
+    ollama_num_ctx: int = 2048
+    # Maximum answer length (tokens). On CPU every token costs ~0.25 s, but the longest good
+    # answers of the evaluation need ~300 tokens: lowering this cuts them.
+    ollama_num_predict: int = 384
 
-    # --- TARGET models (override to trade quality for RAM/latency; compare with `evaluate`) ---
+    # --- Models (override to trade quality for RAM/latency; compare with `evaluate`) ---
     text_embedding_model: str = "BAAI/bge-m3"
     visual_embedding_model: str = "jinaai/jina-clip-v2"
     reranker_model: str = "BAAI/bge-reranker-v2-m3"
+    # Exact Hugging Face commits loaded for each model. Without a pin, an upstream update of the
+    # model repository would silently change the query vectors against an existing index. The
+    # embedding revisions are part of the index identity (`embedding_model_id`): changing one
+    # requires re-ingesting. An empty value loads the repository's latest version (unpinned).
+    # BGE-M3: the commit of its safetensors conversion (refs/pr/130), same weights as main
+    # (verified: identical vectors). Main ships only pytorch_model.bin, a pickle that can run
+    # code when loaded; safetensors cannot.
+    text_embedding_revision: str = "9a0624b896d81da7492a910ffa53731274b6cf3d"
+    visual_embedding_revision: str = "e10d47f5691d0454a0fb5d13f46f2199b74cb436"
+    reranker_revision: str = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
     # Fine-tuned reranker checkpoint (`maintidoc finetune-reranker`); used when the directory
     # exists, otherwise the pretrained `reranker_model` is loaded.
     finetuned_reranker_path: str = "models/reranker-finetuned"
@@ -79,7 +85,7 @@ class Settings(BaseSettings):
     ocr_languages: str = "fra+eng"
 
     # --- Security Secrets ---
-    approval_secret_key: str = Field(default="changeme_approval_key", repr=False)
+    approval_secret_key: str = Field(repr=False)
     # Lifetime of API session tokens (hours).
     session_ttl_hours: int = 12
     # Bearer token for /metrics; when empty, /metrics is served to loopback clients only.
@@ -97,15 +103,15 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     log_json: bool = False
 
-    # --- Budget Limits (optional overrides) ---
-    max_model_calls: int | None = None
-    query_timeout_seconds: int | None = None
+    # --- Budget limits per query ---
+    # Model calls (one answer + at most one citation repair, with headroom).
+    max_model_calls: int = 6
+    # Wall-clock deadline; measured ~80 s per model call on CPU (llama3.2:3b).
+    query_timeout_seconds: int = 240
 
     @model_validator(mode="after")
-    def _reject_default_secrets_in_target(self) -> Settings:
-        """Refuse to start the TARGET profile with placeholder or weak secrets."""
-        if self.maintidoc_profile != Profile.TARGET:
-            return self
+    def _reject_weak_secrets(self) -> Settings:
+        """Refuse to start with placeholder or weak secrets."""
         weak = [
             name
             for name in (
@@ -114,13 +120,13 @@ class Settings(BaseSettings):
                 "approval_secret_key",
                 "qdrant_api_key",
             )
-            if str(getattr(self, name)).startswith("changeme")
+            if not str(getattr(self, name)) or str(getattr(self, name)).startswith("changeme")
         ]
         if len(self.approval_secret_key) < 32 and "approval_secret_key" not in weak:
             weak.append("approval_secret_key (min 32 chars)")
         if weak:
             raise ValueError(
-                "TARGET profile refuses default/weak secrets: "
+                "MaintiDoc refuses missing, default or weak secrets: "
                 + ", ".join(weak)
                 + '. Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"'
             )
@@ -143,21 +149,6 @@ class Settings(BaseSettings):
             port=self.postgres_port,
             database=self.postgres_db,
         ).render_as_string(hide_password=False)
-
-    @cached_property
-    def effective_max_model_calls(self) -> int:
-        """Max LLM calls per query, resolved from override or profile default."""
-        if self.max_model_calls is not None:
-            return self.max_model_calls
-        return 2 if self.maintidoc_profile == Profile.DEV else 6
-
-    @cached_property
-    def effective_query_timeout(self) -> int:
-        """Query timeout in seconds, resolved from override or profile default."""
-        if self.query_timeout_seconds is not None:
-            return self.query_timeout_seconds
-        # TARGET on CPU measured ~80 s per model call (llama3.2:3b), up to 2 calls per query.
-        return 120 if self.maintidoc_profile == Profile.DEV else 240
 
 
 def get_settings() -> Settings:

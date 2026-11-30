@@ -138,7 +138,7 @@ class PostgresStorageAdapter:
         """Resolve active revisions in ONE query, keyed by revision UUID.
 
         Optionally restricted to specific documents and to documents visible to access_groups.
-        Each value holds document_id, revision label and the ingestion embedding profile.
+        Each value holds document_id, revision label and the embedding model that produced its vectors.
         """
         clauses = ["TRUE"]
         params: dict[str, Any] = {}
@@ -151,7 +151,7 @@ class PostgresStorageAdapter:
         stmt = text(
             f"""
             SELECT dr.id, dr.document_id, dr.revision,
-                   COALESCE(dr.validation_report->>'embedding_profile', 'dev') AS embedding_profile
+                   dr.validation_report->>'embedding_model' AS embedding_model
             FROM documents d
             JOIN document_revisions dr ON dr.id = d.active_revision_id
             WHERE {" AND ".join(clauses)}
@@ -423,20 +423,6 @@ class PostgresStorageAdapter:
         with self.engine.connect() as conn:
             rows = conn.execute(stmt, {"rev_ids": rev_ids, "ids": upper_ids}).mappings().all()
             return [dict(r) for r in rows]
-
-    def backfill_content_tsvector(self, revision_id: UUID | None = None) -> int:
-        """Idempotently populate content_tsvector where it is NULL (optionally for one revision)."""
-        stmt = text(
-            """
-            UPDATE elements
-            SET content_tsvector = to_tsvector('french', coalesce(content_text, ''))
-            WHERE content_tsvector IS NULL AND content_text IS NOT NULL
-              AND (CAST(:rev_id AS uuid) IS NULL OR revision_id = CAST(:rev_id AS uuid))
-            """
-        )
-        with self.engine.begin() as conn:
-            result = conn.execute(stmt, {"rev_id": str(revision_id) if revision_id else None})
-            return int(result.rowcount)
 
     # ------------------------------------------------------------------ search
 

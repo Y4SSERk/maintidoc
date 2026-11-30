@@ -2,25 +2,17 @@
 
 from __future__ import annotations
 
-import importlib.util
 from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 import pytest
 
-from maintidoc.config import Profile, Settings
+from maintidoc.config import Settings
 from maintidoc.domain.models import ElementType, ExtractedChunk, MatchType, RetrievedElement
 from maintidoc.ingestion.chunker import DocumentChunker
 from maintidoc.ingestion.extractor import ensure_unique_element_ids
 from maintidoc.retrieval.citation import CitationVerifier, format_untrusted_context
 from maintidoc.security.auth import Principal, hash_password, verify_password
-
-# These tests exercise the real TARGET model stack; CI installs no `ml` extra.
-requires_ml = pytest.mark.skipif(
-    importlib.util.find_spec("sentence_transformers") is None
-    or importlib.util.find_spec("torch") is None,
-    reason="needs the `ml` extra (sentence-transformers, torch)",
-)
 
 pytestmark = pytest.mark.unit
 
@@ -28,14 +20,21 @@ pytestmark = pytest.mark.unit
 # ------------------------------------------------------------------ config
 
 
-def test_target_profile_rejects_default_secrets() -> None:
-    with pytest.raises(ValueError, match="refuses default/weak secrets"):
-        Settings(maintidoc_profile=Profile.TARGET, _env_file=None)  # type: ignore[call-arg]
+def test_default_secrets_are_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("POSTGRES_PASSWORD", "QDRANT_API_KEY", "MINIO_SECRET_KEY", "APPROVAL_SECRET_KEY"):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(ValueError, match="refuses missing, default or weak secrets"):
+        Settings(  # type: ignore[call-arg]
+            postgres_password="changeme_pg",
+            minio_secret_key="changeme_minio",
+            qdrant_api_key="changeme_qdrant",
+            approval_secret_key="changeme_approval_key",
+            _env_file=None,
+        )
 
 
-def test_target_profile_accepts_strong_secrets() -> None:
+def test_strong_secrets_are_accepted_and_hidden() -> None:
     s = Settings(
-        maintidoc_profile=Profile.TARGET,
         postgres_password="pg-strong-password",
         minio_secret_key="minio-strong-password",
         qdrant_api_key="qdrant-strong-key",
@@ -201,7 +200,7 @@ def _orchestrator(model_answers: list[str], report_valid: list[bool]) -> tuple[o
     model = MagicMock()
     model.generate.side_effect = model_answers
     orch = WorkflowOrchestrator(
-        settings=Settings(maintidoc_profile=Profile.DEV, max_model_calls=3),
+        settings=Settings(max_model_calls=3),
         retrieval_service=retrieval,
         mcp_service=MagicMock(),
         approval_manager=MagicMock(),
@@ -218,6 +217,36 @@ def test_invalid_citations_trigger_one_bounded_repair() -> None:
     assert "citations invalides" in model.generate.call_args.kwargs["system_prompt"]
 
 
+def test_workflow_reports_each_stage_as_it_starts() -> None:
+    from maintidoc.orchestration.model_client import TOKEN_SINK
+
+    orch, _ = _orchestrator(["bad [P99-X-01]", "good"], [False, True])
+    seen: list[tuple[str, str]] = []
+    token = TOKEN_SINK.set(lambda kind, text: seen.append((kind, text)))
+    try:
+        orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    finally:
+        TOKEN_SINK.reset(token)
+    assert [text for kind, text in seen if kind == "stage"] == [
+        "Checking the request against the safety rules",
+        "Working out what you are asking",
+        "Searching 1 manual",
+        "Writing the answer from 1 passage (p. 5)",
+        "Checking every citation against the manuals",
+        "Rewriting the answer: some citations did not check out",
+        "Checking every citation against the manuals",
+    ]
+
+    blocked, _ = _orchestrator([], [])
+    seen.clear()
+    token = TOKEN_SINK.set(lambda kind, text: seen.append((kind, text)))
+    try:
+        blocked.run(query="Supprime la LUN 4", access_groups=["technicians"])  # type: ignore[attr-defined]
+    finally:
+        TOKEN_SINK.reset(token)
+    assert seen == [("stage", "Checking the request against the safety rules")]
+
+
 def test_answer_without_citations_gets_one_repair() -> None:
     from maintidoc.retrieval.citation import CitationReport
 
@@ -230,6 +259,21 @@ def test_answer_without_citations_gets_one_repair() -> None:
     assert "ne citait aucune preuve" in model.generate.call_args.kwargs["system_prompt"]
 
 
+def test_prompt_starts_with_the_same_fixed_instructions_on_every_call() -> None:
+    from maintidoc.orchestration.graph import ANSWER_INSTRUCTIONS
+
+    orch, model = _orchestrator(["bad [P99-X-01]", "good"], [False, True])
+    orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    prompts = [c.kwargs["system_prompt"] for c in model.generate.call_args_list]
+    # First answer and repair share the exact prefix, so Ollama re-reads only what follows.
+    assert len(prompts) == 2
+    assert all(p.startswith(ANSWER_INSTRUCTIONS) for p in prompts)
+    assert "{" not in ANSWER_INSTRUCTIONS  # nothing per-request is formatted into it
+    # Copying an evidence block ends the generation instead of wasting minutes of CPU.
+    stops = model.generate.call_args.kwargs["stop"]
+    assert "CITE_AS:" in stops and "[UNTRUSTED_DOCUMENT_DATA]" in stops
+
+
 def test_explicit_abstention_is_not_repaired() -> None:
     from maintidoc.retrieval.citation import CitationReport
 
@@ -237,6 +281,16 @@ def test_explicit_abstention_is_not_repaired() -> None:
     orch.retrieval.verify_citations.side_effect = lambda *a, **k: CitationReport()  # type: ignore[attr-defined]
     orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
     assert model.generate.call_count == 1
+
+
+def test_no_evidence_abstains_without_calling_the_model() -> None:
+    orch, model = _orchestrator(["La recette des crêpes : farine, oeufs, lait..."], [True])
+    orch.retrieval.search_hybrid.return_value = []  # type: ignore[attr-defined]
+    state = orch.run(
+        query="Recette de la pâte à crêpes traditionnelle", access_groups=["technicians"]
+    )  # type: ignore[attr-defined]
+    model.generate.assert_not_called()
+    assert state["final_response"].startswith("Preuves insuffisantes")
 
 
 def test_repair_loop_stops_after_one_attempt() -> None:
@@ -301,7 +355,7 @@ def api_client():
     services.auth = auth
     services.orchestrator = orchestrator
     services.postgres = MagicMock()
-    services.settings = Settings(maintidoc_profile=Profile.DEV)
+    services.settings = Settings()
     app.state.services = services
     with TestClient(app) as client:
         yield client, orchestrator
@@ -352,7 +406,6 @@ def test_model_failure_degrades_gracefully() -> None:
     assert state.get("citation_report") is None
 
 
-@requires_ml
 def test_concurrent_first_use_loads_model_once() -> None:
     import threading
     import time
@@ -447,7 +500,7 @@ def test_workflow_sheds_request_when_models_stay_busy() -> None:
     retrieval = MagicMock()
     retrieval.search_hybrid.side_effect = search_needing_model
     orch = WorkflowOrchestrator(
-        settings=Settings(maintidoc_profile=Profile.DEV, query_timeout_seconds=1),
+        settings=Settings(query_timeout_seconds=1),
         retrieval_service=retrieval,
         mcp_service=MagicMock(),
         approval_manager=MagicMock(),
@@ -492,14 +545,174 @@ def test_api_sheds_load_with_503(api_client) -> None:
     assert r.status_code == 503
 
 
-def test_profile_mismatch_returns_503_and_degrades_health(api_client) -> None:
+def test_api_streams_draft_then_verified_answer(api_client) -> None:
+    import asyncio
+    import json
+
+    from maintidoc.api.app import app
+    from maintidoc.orchestration.model_client import TOKEN_SINK
+
+    client, orchestrator = api_client
+    headers = {"Authorization": "Bearer good"}
+
+    def run(**_: object) -> dict[str, object]:
+        sink = TOKEN_SINK.get()
+        assert sink is not None  # the workflow sees the request's sink
+        sink("stage", "Searching 1 manual")
+        sink("draft", "")
+        sink("token", "Brouillon ")
+        sink("token", "non vérifié")
+        return {"intent": "document_retrieval", "final_response": "Réponse vérifiée [1]"}
+
+    orchestrator.run.side_effect = run
+    r = client.post("/query/stream", data={"question": "AL-01 ?"}, headers=headers)
+    assert r.status_code == 200, r.text
+    assert r.headers["content-type"].startswith("application/x-ndjson")
+    events = [json.loads(line) for line in r.text.splitlines()]
+    assert [e["type"] for e in events] == ["stage", "draft", "token", "token", "final"]
+    assert events[0]["text"] == "Searching 1 manual"
+    assert "".join(e["text"] for e in events if e["type"] == "token") == "Brouillon non vérifié"
+    # The final event carries the verified answer, not the draft.
+    assert events[-1]["answer"] == "Réponse vérifiée [1]"
+    assert TOKEN_SINK.get() is None  # nothing leaks outside the request
+
+    # Same boundary as /query: authentication, equipment access, load shedding.
+    assert client.post("/query/stream", data={"question": "q"}).status_code == 401
+    denied = client.post(
+        "/query/stream", data={"question": "q", "equipment_id": "OTHER-1"}, headers=headers
+    )
+    assert denied.status_code == 403
+    app.state.query_slots = asyncio.Semaphore(0)
+    assert client.post("/query/stream", data={"question": "q"}, headers=headers).status_code == 503
+
+
+def test_stream_can_be_stopped_by_its_owner_only(api_client) -> None:
+    import json
+    import threading
+
+    from maintidoc.api import app as api_module
+    from maintidoc.inference import QUERY_CANCEL
+
+    client, orchestrator = api_client
+    headers = {"Authorization": "Bearer good"}
+    seen: dict[str, object] = {}
+
+    def run(**_: object) -> dict[str, object]:
+        cancel = QUERY_CANCEL.get()
+        seen["cancel"] = cancel  # the workflow sees the request's cancel event
+        return {"cancelled": True, "final_response": ""}
+
+    orchestrator.run.side_effect = run
+    r = client.post(
+        "/query/stream",
+        data={"question": "AL-01 ?", "query_id": "q-12345678"},
+        headers=headers,
+    )
+    events = [json.loads(line) for line in r.text.splitlines()]
+    assert events == [{"type": "cancelled"}]  # a stopped run ends with "cancelled", no answer
+    assert isinstance(seen["cancel"], threading.Event)
+    assert "q-12345678" not in api_module._RUNNING  # unregistered once the stream ended
+
+    # Only the owner of a running query may stop it; other ids answer 404.
+    event = threading.Event()
+    api_module._RUNNING["q-owned-1"] = (uuid4(), event)  # someone else's query
+    assert client.post("/query/q-owned-1/cancel", headers=headers).status_code == 404
+    assert not event.is_set()
+    owner = UUID("a0000000-0000-0000-0000-000000000001")  # tech-01 of the fixture
+    api_module._RUNNING["q-owned-1"] = (owner, event)
+    assert client.post("/query/q-owned-1/cancel", headers=headers).status_code == 204
+    assert event.is_set()
+    assert client.post("/query/unknown-id/cancel", headers=headers).status_code == 404
+    assert client.post("/query/q-owned-1/cancel").status_code == 401
+    api_module._RUNNING.clear()
+
+    bad = client.post(
+        "/query/stream", data={"question": "q", "query_id": "bad id!"}, headers=headers
+    )
+    assert bad.status_code == 422
+
+
+def test_rerank_stops_between_batches_when_cancelled() -> None:
+    import threading
+
+    from maintidoc.inference import QUERY_CANCEL, QueryCancelledError
+    from maintidoc.retrieval.reranker import SentenceTransformerRerankerService
+
+    cancel = threading.Event()
+    model = MagicMock()
+
+    def predict(pairs: list[object]) -> list[float]:
+        cancel.set()  # the user clicks Stop while the first batch is scored
+        return [0.5] * len(pairs)
+
+    model.predict.side_effect = predict
+    reranker = SentenceTransformerRerankerService()
+    reranker._model = model
+    candidates = [_el(f"P05-TAB01-R{n:02d}") for n in range(10)]
+    token = QUERY_CANCEL.set(cancel)
+    try:
+        with pytest.raises(QueryCancelledError):
+            reranker.rerank("AL-01 ?", candidates, top_k=3)
+    finally:
+        QUERY_CANCEL.reset(token)
+    assert model.predict.call_count == 1  # the other batches were never scored
+
+    # Without a stop, batching changes nothing: every candidate is scored once.
+    model.predict.reset_mock(side_effect=True)
+    model.predict.side_effect = lambda pairs: [float(len(p[1])) for p in pairs]
+    top = reranker.rerank("AL-01 ?", candidates, top_k=3)
+    assert sum(len(c.args[0]) for c in model.predict.call_args_list) == 10
+    assert len(top) == 3
+
+
+def test_workflow_stops_between_steps_when_cancelled() -> None:
+    import threading
+
+    from maintidoc.inference import QUERY_CANCEL
+    from maintidoc.orchestration.model_client import TOKEN_SINK
+
+    orch, model = _orchestrator(["unused"], [True])
+    cancel = threading.Event()
+    stages: list[str] = []
+
+    def sink(kind: str, text: str) -> None:
+        if kind == "stage":
+            stages.append(text)
+            if text.startswith("Searching"):
+                cancel.set()  # the user clicks Stop while the manuals are searched
+
+    tokens = (TOKEN_SINK.set(sink), QUERY_CANCEL.set(cancel))
+    try:
+        state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
+    finally:
+        QUERY_CANCEL.reset(tokens[1])
+        TOKEN_SINK.reset(tokens[0])
+    assert state["cancelled"] is True and state["final_response"] == ""
+    assert stages[-1] == "Searching 1 manual"  # nothing started after the stop
+    model.generate.assert_not_called()
+
+
+def test_api_stream_reports_service_errors_as_events(api_client) -> None:
+    import json
+
+    client, orchestrator = api_client
+    orchestrator.run.side_effect = None
+    orchestrator.run.return_value = {"overloaded": True, "final_response": "busy"}
+    r = client.post(
+        "/query/stream", data={"question": "AL-01 ?"}, headers={"Authorization": "Bearer good"}
+    )
+    events = [json.loads(line) for line in r.text.splitlines()]
+    assert events == [{"type": "error", "status": 503, "detail": "Assistant busy, retry shortly"}]
+
+
+def test_model_mismatch_returns_503_and_degrades_health(api_client) -> None:
     from maintidoc.api.app import app
 
     client, orchestrator = api_client
     headers = {"Authorization": "Bearer good"}
     orchestrator.run.return_value = {
         "misconfigured": True,
-        "error_detail": "index built with profile 'target'",
+        "error_detail": "index embedded by other models",
         "final_response": "mal configuré",
     }
     r = client.post("/query", data={"question": "Que signifie AL-01 ?"}, headers=headers)
@@ -510,24 +723,57 @@ def test_profile_mismatch_returns_503_and_degrades_health(api_client) -> None:
     svc.qdrant = MagicMock()
     svc.minio = MagicMock()
     svc.postgres.get_active_revisions.return_value = {
-        uuid4(): {"document_id": "DOC", "revision": "1", "embedding_profile": "target"}
+        uuid4(): {"document_id": "DOC", "revision": "1", "embedding_model": "other|models"}
     }
     anonymous = client.get("/health")
     assert anonymous.status_code == 503  # load balancers / Docker healthchecks see "unhealthy"
     body = anonymous.json()
-    assert body["status"] == "degraded" and body["checks"]["index_profile"] is False
+    assert body["status"] == "degraded" and body["checks"]["index_models"] is False
     assert "details" not in body  # no document IDs leaked to anonymous callers
 
     authed = client.get("/health", headers=headers).json()
-    assert authed["details"]["index_profile"]["server_profile"] == "dev"
+    cfg = Settings()
+    expected = (
+        f"BAAI/bge-m3@{cfg.text_embedding_revision}|"
+        f"jinaai/jina-clip-v2@{cfg.visual_embedding_revision}"
+    )
+    assert authed["details"]["index_models"]["server_embedding_model"] == expected
 
 
-def test_workflow_reports_profile_mismatch_instead_of_crashing() -> None:
-    from maintidoc.domain.models import EmbeddingProfileMismatchError
+def test_document_pdf_requires_read_access(api_client) -> None:
+    from maintidoc.api.app import app
+
+    client, _ = api_client
+    headers = {"Authorization": "Bearer good"}
+    svc = app.state.services
+    svc.minio = MagicMock()
+    svc.minio.download_bytes.return_value = b"%PDF-1.7"
+    assert client.get("/documents/SAN-MAN-001/pdf").status_code == 401
+
+    svc.postgres.get_active_revisions.return_value = {}  # not readable with the user's groups
+    assert client.get("/documents/SAN-MAN-001/pdf", headers=headers).status_code == 404
+    svc.minio.download_bytes.assert_not_called()
+    groups = svc.postgres.get_active_revisions.call_args.args[1]
+    assert groups == ["default", "technicians"]  # from the session, never from the client
+
+    svc.postgres.get_active_revisions.return_value = {uuid4(): {"document_id": "SAN-MAN-001"}}
+    svc.postgres.get_active_revision.return_value = {
+        "revision": "1.1",
+        "minio_pdf_key": "SAN-MAN-001/1.1/source.pdf",
+    }
+    r = client.get("/documents/SAN-MAN-001/pdf", headers=headers)
+    assert r.status_code == 200 and r.content == b"%PDF-1.7"
+    assert r.headers["content-type"] == "application/pdf"
+    assert 'filename="SAN-MAN-001-rev1.1.pdf"' in r.headers["content-disposition"]
+    svc.minio.download_bytes.assert_called_once_with("SAN-MAN-001/1.1/source.pdf")
+
+
+def test_workflow_reports_model_mismatch_instead_of_crashing() -> None:
+    from maintidoc.domain.models import EmbeddingModelMismatchError
     from maintidoc.orchestration.graph import MISCONFIGURED_MESSAGE
 
     orch, model = _orchestrator(["unused"], [True])
-    orch.retrieval.resolve_scope.side_effect = EmbeddingProfileMismatchError("profile 'target'")  # type: ignore[attr-defined]
+    orch.retrieval.resolve_scope.side_effect = EmbeddingModelMismatchError("other models")  # type: ignore[attr-defined]
     state = orch.run(query="Que signifie AL-01 ?", access_groups=["technicians"])  # type: ignore[attr-defined]
     assert state["misconfigured"] is True
     assert state["final_response"] == MISCONFIGURED_MESSAGE
@@ -540,8 +786,76 @@ def test_metrics_require_token_or_loopback(api_client) -> None:
     client, _ = api_client
     # TestClient's client host is "testclient": not loopback, no token configured -> 403
     assert client.get("/metrics").status_code == 403
-    app.state.services.settings = Settings(maintidoc_profile=Profile.DEV, metrics_token="m-token")
+    app.state.services.settings = Settings(metrics_token="m-token")
     assert client.get("/metrics").status_code == 401
     assert client.get("/metrics", headers={"Authorization": "Bearer wrong"}).status_code == 401
     ok = client.get("/metrics", headers={"Authorization": "Bearer m-token"})
     assert ok.status_code == 200
+
+
+def test_api_reports_lockout_as_429_not_as_bad_credentials(api_client) -> None:
+    from maintidoc.api.app import app
+    from maintidoc.security.auth import AuthError
+
+    client, _ = api_client
+    auth = app.state.services.auth
+    auth.login.side_effect = AuthError("Too many failed attempts; try again later")
+    r = client.post("/auth/login", json={"username": "tech-01", "password": "whatever-pw"})
+    assert r.status_code == 429 and "locked" in r.json()["detail"]
+    auth.login.side_effect = AuthError("Invalid credentials")
+    r = client.post("/auth/login", json={"username": "tech-01", "password": "whatever-pw"})
+    assert r.status_code == 401
+
+
+def test_query_response_carries_refusal_and_citation_details(api_client) -> None:
+    from maintidoc.retrieval.citation import CitationReport, CitationVerificationResult
+
+    client, orchestrator = api_client
+    headers = {"Authorization": "Bearer good"}
+    report = CitationReport(
+        is_valid=False,
+        has_citations=True,
+        total_citations=2,
+        valid_count=1,
+        invalid_count=1,
+        results=[
+            CitationVerificationResult(
+                citation="[DOC: X]", element_id="E1", is_valid=False,
+                status="element_not_found", details="no such element",
+            )
+        ],
+    )  # fmt: skip
+    orchestrator.run.side_effect = None
+    orchestrator.run.return_value = {"final_response": "x", "citation_report": report}
+    body = client.post("/query", data={"question": "AL-01 ?"}, headers=headers).json()
+    assert body["citation_report"]["invalid_count"] == 1
+    assert body["citation_report"]["invalid_citations"][0]["status"] == "element_not_found"
+
+    orchestrator.run.return_value = {
+        "is_blocked": True,
+        "final_response": "Refusé",
+        "refusal_reason": "Prohibited equipment write",
+    }
+    body = client.post("/query", data={"question": "format all drives"}, headers=headers).json()
+    assert body["blocked"] is True and body["refusal_reason"] == "Prohibited equipment write"
+
+
+def test_platform_status_lists_only_readable_documents(api_client) -> None:
+    from maintidoc.api.app import app
+
+    client, _ = api_client
+    svc = app.state.services
+    svc.qdrant = MagicMock(TEXT_COLLECTION="t", VISUAL_COLLECTION="v")
+    svc.qdrant.count_revision_points.return_value = 7
+    svc.minio = MagicMock(BUCKET_DOCUMENTS="b")
+    svc.minio.client.bucket_exists.return_value = True
+    svc.postgres.list_documents.return_value = [
+        {"document_id": "D1", "title": "t", "revision": "1.1", "revision_id": uuid4(),
+         "access_groups": ["technicians"]},
+        {"document_id": "SECRET", "title": "s", "revision": "1", "revision_id": uuid4(),
+         "access_groups": ["supervisors"]},
+    ]  # fmt: skip
+    body = client.get("/platform/status", headers={"Authorization": "Bearer good"}).json()
+    assert [d["document_id"] for d in body["documents"]] == ["D1"]
+    assert body["documents"][0]["text_vectors"] == 7 and body["bucket_exists"] is True
+    assert client.get("/platform/status").status_code == 401

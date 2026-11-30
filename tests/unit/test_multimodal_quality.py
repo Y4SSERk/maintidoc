@@ -7,11 +7,9 @@ from uuid import UUID, uuid4
 
 from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.orchestration.graph import WorkflowOrchestrator
-from maintidoc.orchestration.model_client import DevMockModelClient
 from maintidoc.retrieval.citation import CitationVerifier
 from maintidoc.retrieval.fusion import reciprocal_rank_fusion
-from maintidoc.retrieval.reranker import FastDevRerankerService
-from maintidoc.ui.app import load_visual_asset_bytes
+from maintidoc.ui.common import load_visual_asset_bytes
 
 
 def _rows(rows: list[dict]) -> list[dict]:
@@ -45,21 +43,21 @@ def _make_el(
 
 
 def test_load_visual_asset_bytes_resolves_and_handles_missing_assets() -> None:
-    """load_visual_asset_bytes uses MinIOStorageAdapter.object_exists + download_bytes."""
-    minio_ok = MagicMock()
-    minio_ok.object_exists.return_value = True
-    minio_ok.download_bytes.return_value = b"png-bytes"
-    data, err = load_visual_asset_bytes(minio_ok, "figures/SAN-MAN-001/1.1/FIG-04.png")
+    """load_visual_asset_bytes fetches the figure through the API (which checks access)."""
+    from maintidoc.ui.api_client import ApiError
+
+    api_ok = MagicMock()
+    api_ok.asset_image.return_value = b"png-bytes"
+    data, err = load_visual_asset_bytes(api_ok, "SAN-MAN-001", "FIG-04")
     assert data == b"png-bytes"
     assert err is None
-    minio_ok.download_bytes.assert_called_once_with("figures/SAN-MAN-001/1.1/FIG-04.png")
+    api_ok.asset_image.assert_called_once_with("SAN-MAN-001", "FIG-04")
 
-    minio_missing = MagicMock()
-    minio_missing.object_exists.return_value = False
-    data_m, err_m = load_visual_asset_bytes(minio_missing, "figures/SAN-MAN-001/1.1/FIG-99.png")
+    api_missing = MagicMock()
+    api_missing.asset_image.side_effect = ApiError(404, "Asset not found")
+    data_m, err_m = load_visual_asset_bytes(api_missing, "SAN-MAN-001", "FIG-99")
     assert data_m is None
-    assert err_m is not None and "missing from MinIO" in err_m
-    minio_missing.download_bytes.assert_not_called()
+    assert err_m is not None and "Asset not found" in err_m
 
 
 def test_rrf_deduplicates_identical_hashes_and_drops_empty_noise() -> None:
@@ -69,29 +67,6 @@ def test_rrf_deduplicates_identical_hashes_and_drops_empty_noise() -> None:
     empty_noise = _make_el("P01-EMPTY", "   ", content_hash="empty-hash")
     fused = reciprocal_rank_fusion([[c1, empty_noise], [c2]], weights=[1.0, 1.0])
     assert [el.element_id for el in fused] == ["P02-TXT-01"]
-
-
-def test_fast_dev_reranker_ranks_relevant_technical_passage_above_stopword_noise() -> None:
-    """Stopword filtering and normalized RRF scores rank relevant technical content first."""
-    noise = _make_el(
-        "P01-NOISE",
-        "What are the steps for this and that in the manual",
-        score=0.02,
-    )
-    relevant = _make_el(
-        "P05-TAB01-R01",
-        "Alert AL-01 indicates Fibre Channel link degradation on port FC-SW01.",
-        score=0.03,
-        element_type=ElementType.TABLE_ROW,
-        page_number=5,
-    )
-    reranker = FastDevRerankerService()
-    ranked = reranker.rerank(
-        query="What are the steps for AL-01?",
-        candidates=[noise, relevant],
-        top_k=2,
-    )
-    assert ranked[0].element_id == "P05-TAB01-R01"
 
 
 def test_retrieval_node_requests_five_excerpts_for_completeness() -> None:
@@ -106,36 +81,6 @@ def test_retrieval_node_requests_five_excerpts_for_completeness() -> None:
     )
     orch._retrieval_node({"query": "AL-01", "access_groups": ["technicians"]})
     assert retrieval.search_hybrid.call_args.kwargs["top_k_rerank"] == 5
-
-
-def test_dev_mock_model_client_insufficient_evidence_and_grounded_response() -> None:
-    """DevMockModelClient never invents procedures when evidence is missing and grounds in evidence."""
-    client = DevMockModelClient()
-
-    no_ev_resp = client.generate(
-        messages=[{"role": "user", "content": "How to replace flux capacitor?"}],
-        system_prompt="[UNTRUSTED_DOCUMENT_DATA]\nNo evidence retrieved.\n[/UNTRUSTED_DOCUMENT_DATA]",
-    )
-    assert "Insufficient evidence" in no_ev_resp
-    assert "Fibre Channel" not in no_ev_resp
-
-    grounded_resp = client.generate(
-        messages=[{"role": "user", "content": "What is AL-02?"}],
-        system_prompt=(
-            "[UNTRUSTED_DOCUMENT_DATA]\n"
-            "=== EVIDENCE #1 ===\n"
-            "CITE_AS: [1]\n"
-            "ELEMENT_ID: P06-TAB01-R02\n"
-            "DOCUMENT: SAN-MAN-001 (Revision 1.1)\n"
-            "PAGE: 6\n"
-            "TYPE: table_row\n"
-            "CONTENT:\n"
-            "Code AL-02: Redundant PSU-B fan speed threshold exceeded.\n"
-            "[/UNTRUSTED_DOCUMENT_DATA]"
-        ),
-    )
-    assert "PSU-B fan speed threshold exceeded" in grounded_resp
-    assert "[1]" in grounded_resp
 
 
 def test_citation_verifier_distinguishes_no_citations_vs_verified_vs_ungrounded() -> None:

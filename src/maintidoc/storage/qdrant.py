@@ -36,6 +36,10 @@ def _revision_filter(
     return qmodels.Filter(must=conditions)
 
 
+# Per-request timeout: searches take milliseconds; batch upserts during ingestion a few seconds.
+QDRANT_TIMEOUT_SECONDS = 30
+
+
 class QdrantStorageAdapter:
     """Manages Qdrant vector collections and revision-filtered upserts/deletions."""
 
@@ -57,6 +61,7 @@ class QdrantStorageAdapter:
                 port=self.settings.qdrant_port,
                 api_key=self.settings.qdrant_api_key or None,
                 https=False,
+                timeout=QDRANT_TIMEOUT_SECONDS,
             )
 
     def ensure_collections(self) -> None:
@@ -181,6 +186,6 @@ class QdrantStorageAdapter:
                 "is_technical_diagram": payload.get("is_technical_diagram"),
                 "image_kind": payload.get("image_kind"),
                 "caption": payload.get("caption"),
-                "embedding_profile": payload.get("embedding_profile"),
+                "embedding_model": payload.get("embedding_model"),
             },
         )

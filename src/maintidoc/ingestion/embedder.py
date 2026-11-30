@@ -1,117 +1,125 @@
-"""Embedding generation services supporting dual profiles (BGE-M3/Jina CLIP target & fast dev)."""
+"""Embedding services: BGE-M3 for text, Jina CLIP v2 for images and text-to-figure search."""
 
 from __future__ import annotations
 
-import hashlib
+import logging
 import warnings
 from functools import lru_cache
 from typing import Any, Protocol
 
 import numpy as np
 
-from maintidoc.config import Profile, Settings, get_settings
+from maintidoc.config import Settings, get_settings
 from maintidoc.inference import model_slot
+
+logger = logging.getLogger(__name__)
+
+_LORA_PROBE = "Schéma de câblage du contrôleur A"
+
+
+def _lora_layers(model: Any) -> list[Any]:
+    """Modules whose weight carries a task-LoRA parametrization (Jina's XLM-RoBERTa flash)."""
+    layers = []
+    for module in model.modules():
+        params = getattr(module, "parametrizations", None)
+        if params is not None and "weight" in params and hasattr(params.weight[0], "lora_forward"):
+            layers.append(module)
+    return layers
+
+
+def merge_task_lora(model: Any) -> bool:
+    """Fold the LoRA adapter of the task the text encoder uses into its weights, once.
+
+    Jina CLIP v2's text tower re-applies its task adapter to every weight matrix (embedding
+    table included) on every call, which costs seconds per query on CPU whatever the text
+    length. When a single task is used, merging it once gives the same vectors for a fraction
+    of the cost. Returns True when merged; the caller verifies the vectors are unchanged.
+    """
+    import torch
+
+    layers = _lora_layers(model)
+    if not layers:
+        return False
+    seen: set[int] = set()
+    originals = []
+    for layer in layers:
+        param = layer.parametrizations.weight[0]
+        original = param.lora_forward
+
+        def recording(x: Any, current_task: Any, _orig: Any = original) -> Any:
+            seen.add(int(current_task))
+            return _orig(x, current_task=current_task)
+
+        originals.append((param, original))
+        param.lora_forward = recording
+    try:
+        model.encode([_LORA_PROBE], normalize_embeddings=True)
+    finally:
+        for param, original in originals:
+            param.lora_forward = original
+    if len(seen) != 1:
+        logger.info("Jina text LoRA not merged: tasks used %s", sorted(seen))
+        return False
+    task = seen.pop()
+
+    def merged(x: Any, current_task: Any, _task: int = task) -> Any:
+        if int(current_task) != _task:
+            raise RuntimeError(f"LoRA merged for task {_task}, called with {current_task}")
+        return x
+
+    with torch.no_grad():
+        for layer in layers:
+            weight = layer.parametrizations.weight
+            param = weight[0]
+            weight.original.copy_(param.lora_forward(weight.original, current_task=task))
+            param.lora_forward = merged
+    return True
 
 
 class EmbeddingService(Protocol):
-    """Protocol for embedding generation across dense text and visual search spaces."""
+    """Protocol for embedding generation across dense text and visual search spaces.
 
-    profile_name: str
+    `model_id` identifies the models that produced the vectors; it is stored with each ingested
+    revision, and queries refuse revisions embedded by other models (incomparable vectors).
+    """
+
+    model_id: str
 
     def embed_text(self, texts: list[str]) -> list[list[float]]:
         """Generate 1024-dimensional normalized dense embeddings for text chunks and text queries.
 
-        Operates in the dense text space (BGE-M3 in target profile).
+        Operates in the dense text space (BGE-M3).
         """
         ...
 
     def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
         """Generate 1024-dimensional normalized dense embeddings for figure images and user photos.
 
-        Operates in the visual multimodal space (Jina CLIP v2 image encoder in target profile).
+        Operates in the visual multimodal space (Jina CLIP v2 image encoder).
         """
         ...
 
     def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
         """Generate 1024-dimensional normalized dense embeddings for text queries searching figures.
 
-        Operates in the shared visual multimodal space (Jina CLIP v2 text encoder in target profile).
+        Operates in the shared visual multimodal space (Jina CLIP v2 text encoder).
         """
         ...
 
 
-class FastDevEmbeddingService:
-    """Deterministic, offline 1024-dimensional embedding generator for development & CI.
+def embedding_model_id(
+    text_model: str, visual_model: str, text_revision: str = "", visual_revision: str = ""
+) -> str:
+    """Identity of the vectors an embedder produces (stored with every ingested revision).
 
-    Produces normalized 1024-dim vectors without requiring external weights, network,
-    or GPU memory, while preserving lexical and cross-modal similarity through feature hashing.
+    Includes the pinned model commits: the same model name at another commit can produce
+    different vectors, which must not be mixed with an existing index.
     """
 
-    DIMENSION = 1024
-    profile_name: str = "dev"
+    def _part(name: str, rev: str) -> str:
+        return f"{name}@{rev}" if rev else name
 
-    def embed_text(self, texts: list[str]) -> list[list[float]]:
-        """Vectorize text in the dense text space."""
-        if not texts:
-            return []
-        return [self._vectorize_text(text, salt="text_space") for text in texts]
-
-    def embed_image(self, images_bytes: list[bytes]) -> list[list[float]]:
-        """Vectorize image bytes in the visual multimodal space."""
-        if not images_bytes:
-            return []
-        return [self._vectorize_bytes(img) for img in images_bytes]
-
-    def embed_text_for_visual(self, texts: list[str]) -> list[list[float]]:
-        """Vectorize text queries in the visual multimodal space."""
-        if not texts:
-            return []
-        return [self._vectorize_text(text, salt="visual_space") for text in texts]
-
-    def _vectorize_text(self, text: str, salt: str = "text_space") -> list[float]:
-        """Convert text to a normalized 1024-dimensional dense vector via feature hashing."""
-        arr = np.zeros(self.DIMENSION, dtype=np.float32)
-        words = text.lower().split()
-        if not words:
-            arr[0] = 1.0
-            return arr.tolist()
-
-        for word in words:
-            token = f"{salt}:{word}"
-            h = int(hashlib.md5(token.encode("utf-8")).hexdigest(), 16)
-            idx = h % self.DIMENSION
-            sign = 1.0 if (h >> 16) & 1 else -1.0
-            arr[idx] += sign
-
-            # Hash character 3-grams for subword similarity
-            for i in range(max(0, len(word) - 2)):
-                tri = f"{salt}:{word[i : i + 3]}"
-                tri_h = int(hashlib.md5(tri.encode("utf-8")).hexdigest(), 16)
-                tri_idx = tri_h % self.DIMENSION
-                tri_sign = 0.5 if (tri_h >> 16) & 1 else -0.5
-                arr[tri_idx] += tri_sign
-
-        norm = float(np.linalg.norm(arr))
-        if norm > 0:
-            arr = arr / norm
-        else:
-            arr[0] = 1.0
-        return arr.tolist()
-
-    def _vectorize_bytes(self, data: bytes) -> list[float]:
-        """Convert arbitrary image bytes to a deterministic normalized 1024-dim vector."""
-        arr = np.zeros(self.DIMENSION, dtype=np.float32)
-        digest = hashlib.sha256(data).digest()
-        seed = int.from_bytes(digest[:4], "big")
-        rng = np.random.default_rng(seed)
-        arr = rng.standard_normal(self.DIMENSION).astype(np.float32)
-
-        norm = float(np.linalg.norm(arr))
-        if norm > 0:
-            arr = arr / norm
-        else:
-            arr[0] = 1.0
-        return arr.tolist()
+    return f"{_part(text_model, text_revision)}|{_part(visual_model, visual_revision)}"
 
 
 def _check_ram(min_free_gib: float = 1.0) -> None:
@@ -132,13 +140,12 @@ def _check_ram(min_free_gib: float = 1.0) -> None:
         if free_gib < min_free_gib:
             raise RuntimeError(
                 f"Insufficient free RAM ({free_gib:.1f} GiB). "
-                f"TARGET profile requires >={min_free_gib:.1f} GiB free memory "
-                "to safely load production models on CPU."
+                f"Loading the models requires >={min_free_gib:.1f} GiB free memory on CPU."
             )
     except ImportError:
         warnings.warn(
             "psutil is not installed — RAM guard is disabled. "
-            "TARGET profile needs >=1.0 GiB free RAM per model on CPU. "
+            "Each model needs >=1.0 GiB free RAM on CPU. "
             "Install psutil to enable automatic enforcement: pip install psutil",
             RuntimeWarning,
             stacklevel=3,
@@ -146,7 +153,7 @@ def _check_ram(min_free_gib: float = 1.0) -> None:
 
 
 class SentenceTransformerEmbeddingService:
-    """TARGET profile dense text & multimodal embedding service.
+    """Dense text & multimodal embedding service.
 
     Text embeddings: BAAI/bge-m3  (1024 dimensions)
     Image embeddings: jinaai/jina-clip-v2  (1024 dimensions, shared text/image space)
@@ -155,23 +162,28 @@ class SentenceTransformerEmbeddingService:
     avoid reloading them for every query.  On a 16 GB RAM machine, loading models
     lazily consumes approximately 1.1-1.2 GiB each.
 
-    Raises RuntimeError explicitly if model loading fails — no silent fallback to
-    dev stubs or zero vectors is ever attempted.
+    Raises RuntimeError explicitly if model loading fails — never falls back to placeholder
+    vectors.
     """
-
-    profile_name: str = "target"
 
     def __init__(
         self,
         text_model_name: str = "BAAI/bge-m3",
         visual_model_name: str = "jinaai/jina-clip-v2",
         target_dim: int = 1024,
+        text_revision: str = "",
+        visual_revision: str = "",
     ) -> None:
         # Guard runs before any weight is touched so we fail fast.
         _check_ram(min_free_gib=1.0)
 
         self.text_model_name = text_model_name
         self.visual_model_name = visual_model_name
+        self.text_revision = text_revision or None
+        self.visual_revision = visual_revision or None
+        self.model_id = embedding_model_id(
+            text_model_name, visual_model_name, text_revision, visual_revision
+        )
         self.target_dim = target_dim
         self._text_model: Any = None
         self._visual_model: Any = None
@@ -181,18 +193,51 @@ class SentenceTransformerEmbeddingService:
             if self._text_model is None:
                 from sentence_transformers import SentenceTransformer
 
-                self._text_model = SentenceTransformer(self.text_model_name)
+                self._text_model = SentenceTransformer(
+                    self.text_model_name, revision=self.text_revision
+                )
             return self._text_model
 
     def _get_visual_model(self) -> Any:
         with model_slot():
             if self._visual_model is None:
-                from sentence_transformers import SentenceTransformer
-
-                self._visual_model = SentenceTransformer(
-                    self.visual_model_name, trust_remote_code=True
-                )
+                self._visual_model = self._load_visual_model()
             return self._visual_model
+
+    def _load_visual_model(self) -> Any:
+        """Load Jina CLIP and merge its text-task adapter if that leaves the vectors unchanged."""
+        from sentence_transformers import SentenceTransformer
+
+        model = SentenceTransformer(
+            self.visual_model_name, revision=self.visual_revision, trust_remote_code=True
+        )
+        before = model.encode([_LORA_PROBE], normalize_embeddings=True)[0]
+        try:
+            merged = merge_task_lora(model)
+        except Exception:
+            logger.exception("Jina text LoRA merge failed; reloading the unmerged model")
+            return SentenceTransformer(
+                self.visual_model_name, revision=self.visual_revision, trust_remote_code=True
+            )
+        if not merged:
+            return model
+        after = model.encode([_LORA_PROBE], normalize_embeddings=True)[0]
+        similarity = float(np.dot(before, after))
+        if similarity < 0.9999:
+            logger.error(
+                "Jina text LoRA merge changed the vectors (cosine %.6f); reloading unmerged",
+                similarity,
+            )
+            return SentenceTransformer(
+                self.visual_model_name, revision=self.visual_revision, trust_remote_code=True
+            )
+        logger.info("Jina text LoRA merged once at load (probe cosine %.6f)", similarity)
+        return model
+
+    def warm_up(self) -> None:
+        """Load both encoders now instead of on the first query."""
+        self._get_text_model()
+        self._get_visual_model()
 
     @staticmethod
     def _encode(model: Any, inputs: list[Any]) -> list[list[float]]:
@@ -237,7 +282,7 @@ class SentenceTransformerEmbeddingService:
             got = arr.shape[1] if arr.ndim == 2 else arr.shape
             raise ValueError(
                 f"Embedding dimension mismatch: expected {self.target_dim}, got {got}. "
-                "Target profile forbids silent padding or truncation."
+                "Vectors are never silently padded or truncated."
             )
         norms = np.linalg.norm(arr, axis=1, keepdims=True)
         if np.any(norms == 0.0):
@@ -247,25 +292,21 @@ class SentenceTransformerEmbeddingService:
 
 
 @lru_cache(maxsize=2)
-def _shared_target_service(
-    text_model: str, visual_model: str
+def _shared_service(
+    text_model: str, visual_model: str, text_revision: str, visual_revision: str
 ) -> SentenceTransformerEmbeddingService:
-    """One process-wide target embedder per model pair: ingestion and retrieval share weights."""
-    return SentenceTransformerEmbeddingService(text_model, visual_model)
+    """One process-wide embedder per model pair: ingestion and retrieval share weights."""
+    return SentenceTransformerEmbeddingService(
+        text_model, visual_model, text_revision=text_revision, visual_revision=visual_revision
+    )
 
 
-def get_embedding_service(
-    prefer_dev: bool | None = None, settings: Settings | None = None
-) -> EmbeddingService:
-    """Factory creating the embedding service for the active profile.
-
-    prefer_dev overrides the profile; otherwise the profile comes from settings. The target
-    service raises immediately on model-loading failure: simulated embeddings are never
-    silently substituted in production pipelines.
-    """
+def get_embedding_service(settings: Settings | None = None) -> EmbeddingService:
+    """Shared embedding service for the configured models (loaded lazily, never simulated)."""
     cfg = settings or get_settings()
-    if prefer_dev is None:
-        prefer_dev = cfg.maintidoc_profile == Profile.DEV
-    if prefer_dev:
-        return FastDevEmbeddingService()
-    return _shared_target_service(cfg.text_embedding_model, cfg.visual_embedding_model)
+    return _shared_service(
+        cfg.text_embedding_model,
+        cfg.visual_embedding_model,
+        cfg.text_embedding_revision,
+        cfg.visual_embedding_revision,
+    )

@@ -41,7 +41,7 @@ class ValidationReport(BaseModel):
     visual_elements: int
     vector_count: int
     minio_assets_verified: int
-    embedding_profile: str = "dev"
+    embedding_model: str
     errors: list[str] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
 
@@ -93,7 +93,7 @@ class RetrievedElement(BaseModel):
     structured_data: dict[str, Any] = Field(default_factory=dict)
 
 
-class EmbeddingProfileMismatchError(RuntimeError):
-    """Raised when query embedding profile does not match the active revision ingestion profile."""
+class EmbeddingModelMismatchError(RuntimeError):
+    """Raised when the query embedder's models did not embed an active revision."""
 
     pass

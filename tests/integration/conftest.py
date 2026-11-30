@@ -5,7 +5,7 @@ tests/conftest.py points the settings at a dedicated PostgreSQL database (``main
 
 1. recreates the test database and applies the Alembic migrations (which also seed the
    reference users, equipment and history the tests rely on);
-2. ingests the reference manual with the DEV profile, the corpus integration tests query;
+2. ingests the reference manual (with the model doubles of tests/doubles.py);
 3. at session end drops the database, the test collections and the test bucket, and
    permanently deletes the MLflow experiments the tests created (named ``_test_…``).
 
@@ -139,7 +139,7 @@ def _purge_mlflow_test_experiments(settings: Settings) -> None:
 
 
 @pytest.fixture(scope="session", autouse=True)
-def isolated_stores(settings: Settings) -> Iterator[None]:
+def isolated_stores(settings: Settings, model_doubles: None) -> Iterator[None]:
     if not settings.postgres_db.endswith("_test"):  # never recreate a real database
         pytest.exit(f"Refusing to run integration tests on database {settings.postgres_db!r}")
     try:

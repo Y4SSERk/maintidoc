@@ -42,10 +42,37 @@ class CaseResult:
     reason: str = ""
 
 
+# Quality targets of the built-in dataset (`maintidoc evaluate --check-targets` fails below
+# them). Set from measured runs of the real models (2026-11-29: Recall@5 0.746, nDCG@5 0.587,
+# MRR@10 0.542, exactness 0.92-1.0, citations 1.0) with margin for llama3.2's run-to-run
+# variance. Raise them as the system improves; never lower them to make a change pass.
+QUALITY_TARGETS: dict[str, float] = {
+    "recall_at_5": 0.70,
+    "ndcg_at_5": 0.55,
+    "mrr_at_10": 0.50,
+    "answer_exactness": 0.90,
+    "citation_validity": 0.95,
+    "guard_accuracy": 1.0,
+    "abstention_accuracy": 1.0,
+}
+
+
+def target_failures(
+    summary: dict[str, Any], targets: dict[str, float] = QUALITY_TARGETS
+) -> list[str]:
+    """Metrics below their target (a metric missing from the run counts as a failure)."""
+    failures = []
+    for metric, target in targets.items():
+        value = summary.get(metric)
+        if value is None or value < target:
+            failures.append(f"{metric} {value} < target {target}")
+    return failures
+
+
 @dataclass
 class EvaluationReport:
     dataset: str
-    profile: str
+    models: str
     results: list[CaseResult]
     duration_seconds: float
 
@@ -60,7 +87,7 @@ class EvaluationReport:
     def summary(self) -> dict[str, Any]:
         return {
             "dataset": self.dataset,
-            "profile": self.profile,
+            "models": self.models,
             "cases": len(self.results),
             "recall_at_5": self._avg("retrieval", "recall_at_5"),
             "ndcg_at_5": self._avg("retrieval", "ndcg_at_5"),
@@ -183,7 +210,9 @@ def run_evaluation(
         elif kind == "abstain":
             hits = retrieval.search_hybrid(query=case["query"], access_groups=groups)
             ok = not hits
-            if not ok and orchestrator is not None:
+            # End to end, the *answer* must abstain: empty retrieval alone does not stop a
+            # model from answering out of its own knowledge.
+            if orchestrator is not None:
                 answer = _norm(
                     orchestrator.run(query=case["query"], access_groups=groups).get(
                         "final_response", ""
@@ -200,7 +229,11 @@ def run_evaluation(
 
     report = EvaluationReport(
         dataset=dataset.get("name", "custom"),
-        profile=settings.maintidoc_profile.value,
+        models=(
+            f"{settings.text_embedding_model}@{settings.text_embedding_revision[:7]} | "
+            f"{settings.visual_embedding_model}@{settings.visual_embedding_revision[:7]} | "
+            f"{settings.reranker_model}@{settings.reranker_revision[:7]} | {settings.ollama_model}"
+        ),
         results=results,
         duration_seconds=time.perf_counter() - start,
     )
@@ -215,8 +248,8 @@ def _log_mlflow(report: EvaluationReport, tracking_uri: str) -> None:
     mlflow.set_tracking_uri(tracking_uri)
     mlflow.set_experiment("maintidoc-evaluation")
     summary = report.summary()
-    with mlflow.start_run(run_name=f"eval-{report.dataset}-{report.profile}"):
-        mlflow.log_params({"dataset": report.dataset, "profile": report.profile})
+    with mlflow.start_run(run_name=f"eval-{report.dataset}"):
+        mlflow.log_params({"dataset": report.dataset, "models": report.models})
         mlflow.log_metrics(
             {
                 k: float(v)

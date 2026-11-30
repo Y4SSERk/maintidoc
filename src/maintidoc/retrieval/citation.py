@@ -288,6 +288,18 @@ def format_untrusted_context(
     return "\n".join(lines)
 
 
+# Lines of the evidence format above that never belong in an answer. Small models sometimes
+# start copying whole evidence blocks (measured: up to ~2 minutes of CPU on one answer, which then
+# fails the citation check). Generation stops at the first one. A bare "=== EVIDENCE #n ===" is
+# not included: models often open a good answer with it, and the answer cleanup removes it.
+EVIDENCE_ECHO_STOPS: list[str] = [
+    "[UNTRUSTED_DOCUMENT_DATA]",
+    "[/UNTRUSTED_DOCUMENT_DATA]",
+    "CITE_AS:",
+    "ELEMENT_ID:",
+]
+
+
 class CitationVerifier:
     """Validates citations against PostgreSQL metadata and checks technical-code claim support."""
 

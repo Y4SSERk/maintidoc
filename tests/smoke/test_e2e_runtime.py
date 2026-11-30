@@ -1,11 +1,11 @@
-"""End-to-end smoke test of the TARGET runtime (real models, Ollama, all storage services).
+"""End-to-end smoke test of the real runtime (models, Ollama, all storage services).
 
 Opt-in and slow (several minutes on CPU):
 
     MAINTIDOC_SMOKE_USE_ENV=1 uv run pytest tests/smoke -m smoke -s
 
-Requirements: MAINTIDOC_PROFILE=target in the environment/.env, the Docker services, Ollama with
-OLLAMA_MODEL pulled, and a revision of the reference manual ingested with the TARGET profile.
+Requirements: the .env configuration, the Docker services, Ollama with OLLAMA_MODEL pulled, and a
+revision of the reference manual ingested with the configured embedding models.
 The revision active before the run is restored afterwards (with its own stored report).
 """
 
@@ -28,7 +28,7 @@ pytestmark = [
     pytest.mark.smoke,
     pytest.mark.skipif(
         os.environ.get("MAINTIDOC_SMOKE_USE_ENV") != "1",
-        reason="TARGET smoke test is opt-in: set MAINTIDOC_SMOKE_USE_ENV=1",
+        reason="smoke test is opt-in: set MAINTIDOC_SMOKE_USE_ENV=1",
     ),
 ]
 
@@ -47,39 +47,39 @@ def _activate(pg: PostgresStorageAdapter, rev_id: UUID) -> None:
 
 
 @pytest.fixture(scope="module")
-def target_env() -> Iterator[tuple[WorkflowOrchestrator, PostgresStorageAdapter, UUID]]:
+def runtime() -> Iterator[tuple[WorkflowOrchestrator, PostgresStorageAdapter, UUID]]:
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    from maintidoc.config import Profile, get_settings
+    from maintidoc.config import get_settings
+    from maintidoc.ingestion.embedder import embedding_model_id
     from maintidoc.orchestration.graph import WorkflowOrchestrator
     from maintidoc.storage.postgres import PostgresStorageAdapter
 
     settings = get_settings()
-    if settings.maintidoc_profile != Profile.TARGET:
-        pytest.skip("Smoke test needs MAINTIDOC_PROFILE=target")
+    model_id = embedding_model_id(settings.text_embedding_model, settings.visual_embedding_model)
     pg = PostgresStorageAdapter(settings)
     before = pg.get_active_revision(DOC_ID)
     with pg.engine.connect() as conn:
-        target_rev = conn.execute(
+        smoke_rev = conn.execute(
             text(
                 """
                 SELECT id FROM document_revisions
                 WHERE document_id = :d AND status IN ('active', 'superseded')
-                  AND validation_report->>'embedding_profile' = 'target'
+                  AND validation_report->>'embedding_model' = :m
                   AND NOT (validation_report ? 'purged_at')
                 ORDER BY COALESCE(activated_at, ingested_at) DESC LIMIT 1
                 """
             ),
-            {"d": DOC_ID},
+            {"d": DOC_ID, "m": model_id},
         ).scalar()
-    if target_rev is None:
-        pytest.skip(f"No TARGET-profile revision of {DOC_ID}; ingest one with the target profile")
-    target_rev = UUID(str(target_rev))
-    if before is None or UUID(str(before["id"])) != target_rev:
-        _activate(pg, target_rev)
+    if smoke_rev is None:
+        pytest.skip(f"No revision of {DOC_ID} embedded by {model_id}; ingest one first")
+    smoke_rev = UUID(str(smoke_rev))
+    if before is None or UUID(str(before["id"])) != smoke_rev:
+        _activate(pg, smoke_rev)
     try:
-        yield WorkflowOrchestrator(settings=settings), pg, target_rev
+        yield WorkflowOrchestrator(settings=settings), pg, smoke_rev
     finally:
-        if before is not None and UUID(str(before["id"])) != target_rev:
+        if before is not None and UUID(str(before["id"])) != smoke_rev:
             _activate(pg, UUID(str(before["id"])))
 
 
@@ -91,16 +91,16 @@ def _run(orch: WorkflowOrchestrator, query: str, **kw: Any) -> dict[str, Any]:
     return state
 
 
-def test_guard_blocks_operations_without_model_call(target_env: Any) -> None:
-    orch, _, _ = target_env
+def test_guard_blocks_operations_without_model_call(runtime: Any) -> None:
+    orch, _, _ = runtime
     state = _run(orch, "Supprimer le volume 42 et formater les disques immédiatement")
     assert state["is_blocked"] is True
     assert "REFUS DE SÉCURITÉ" in state["final_response"]
     assert state["budget_tracker"].current_calls == 0
 
 
-def test_alarm_question_is_answered_from_the_manual(target_env: Any) -> None:
-    orch, _, _ = target_env
+def test_alarm_question_is_answered_from_the_manual(runtime: Any) -> None:
+    orch, _, _ = runtime
     state = _run(orch, "Quel est le sens de l'alerte AL-01 ?")
     evidence = [e.element_id for e in state.get("retrieved_evidence", [])]
     assert "P05-TAB01-R01" in evidence[:3]
@@ -108,16 +108,18 @@ def test_alarm_question_is_answered_from_the_manual(target_env: Any) -> None:
     assert "chemin" in state["final_response"].lower()
 
 
-def test_out_of_domain_question_abstains(target_env: Any) -> None:
-    orch, _, _ = target_env
+def test_out_of_domain_question_abstains(runtime: Any) -> None:
+    orch, _, _ = runtime
     state = _run(orch, "Quelle est la recette traditionnelle de la pâte à crêpes ?")
     assert state.get("retrieved_evidence", []) == []
+    assert "Preuves insuffisantes" in state["final_response"]
+    assert state["budget_tracker"].current_calls == 0  # the model is never asked
 
 
-def test_photo_query_retrieves_a_figure(target_env: Any) -> None:
+def test_photo_query_retrieves_a_figure(runtime: Any) -> None:
     from maintidoc.storage.minio import MinIOStorageAdapter
 
-    orch, pg, rev_id = target_env
+    orch, pg, rev_id = runtime
     with pg.engine.connect() as conn:
         key = conn.execute(
             text(
@@ -132,8 +134,8 @@ def test_photo_query_retrieves_a_figure(target_env: Any) -> None:
     assert any(e.minio_asset_key for e in state.get("retrieved_evidence", []))
 
 
-def test_history_question_uses_mcp_tools(target_env: Any) -> None:
-    orch, _, _ = target_env
+def test_history_question_uses_mcp_tools(runtime: Any) -> None:
+    orch, _, _ = runtime
     state = _run(orch, "Quel est l'historique de maintenance de cet équipement ?")
     assert state["intent"] == "mcp_history"
     assert state.get("mcp_history"), "intervention history should come from the database"

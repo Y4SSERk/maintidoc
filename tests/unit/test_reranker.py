@@ -1,4 +1,4 @@
-"""Unit tests for cross-encoder reranking services (FastDev & SentenceTransformer)."""
+"""Unit tests for cross-encoder reranking services."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ from uuid import uuid4
 
 from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.retrieval.reranker import (
-    FastDevRerankerService,
     SentenceTransformerRerankerService,
     get_reranker_service,
 )
@@ -32,48 +31,28 @@ def _make_candidate(
     )
 
 
-def test_fast_dev_reranker_empty():
-    reranker = FastDevRerankerService()
-    assert reranker.rerank("query", []) == []
+def test_reranker_factory_returns_pretrained_cross_encoder(tmp_path):
+    from unittest.mock import MagicMock
 
-
-def test_fast_dev_reranker_technical_code_boost():
-    reranker = FastDevRerankerService()
-
-    cand_generic = _make_candidate(
-        "P01",
-        "Introduction générale à la baie de stockage SAN.",
-        score=0.8,
+    settings = MagicMock(
+        reranker_model="BAAI/bge-reranker-v2-m3", finetuned_reranker_path=str(tmp_path / "none")
     )
-    cand_alarm = _make_candidate(
-        "P05",
-        "Alerte critique AL-01 : dégradation du chemin optique Fibre Channel.",
-        score=0.4,  # lower incoming score
-    )
+    service = get_reranker_service(settings)
+    assert isinstance(service, SentenceTransformerRerankerService)
+    assert service.model_name_or_path == "BAAI/bge-reranker-v2-m3"
 
-    query = "Que faire en cas d'alerte AL-01 ?"
-    results = reranker.rerank(query, [cand_generic, cand_alarm], top_k=2)
 
-    assert len(results) == 2
-    # cand_alarm should jump to rank 1 due to exact AL-01 match + token overlap
-    assert results[0].element_id == "P05"
+def test_cross_encoder_scores_order_and_truncate():
+    from unittest.mock import MagicMock
+
+    svc = SentenceTransformerRerankerService("any")
+    svc._model = MagicMock()
+    svc._model.predict.return_value = [0.1, 0.9, 0.5]
+    cands = [_make_candidate("P1", "a"), _make_candidate("P2", "b"), _make_candidate("P3", "c")]
+
+    results = svc.rerank("AL-01 ?", cands, top_k=2)
+
+    assert [r.element_id for r in results] == ["P2", "P3"]
     assert results[0].match_type == MatchType.RERANKED
-    assert "rerank_score" in results[0].structured_data
-
-
-def test_fast_dev_reranker_truncates_to_top_k():
-    reranker = FastDevRerankerService()
-    candidates = [_make_candidate(f"P{i}", f"Texte {i}") for i in range(10)]
-
-    results = reranker.rerank("Texte", candidates, top_k=3)
-    assert len(results) == 3
-
-
-def test_reranker_factory_profiles():
-    dev_service = get_reranker_service(prefer_dev=True)
-    assert isinstance(dev_service, FastDevRerankerService)
-    assert dev_service.profile_name == "dev"
-
-    target_service = get_reranker_service(prefer_dev=False)
-    assert isinstance(target_service, SentenceTransformerRerankerService)
-    assert target_service.profile_name == "target"
+    assert results[0].structured_data["rerank_score"] == 0.9
+    assert svc.rerank("q", []) == []

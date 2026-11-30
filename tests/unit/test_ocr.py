@@ -90,7 +90,7 @@ def test_ingestion_report_warns_about_scanned_pages_without_ocr() -> None:
         postgres=MagicMock(),
         minio=MagicMock(),
         qdrant=MagicMock(),
-        embedder=MagicMock(profile_name="dev"),
+        embedder=MagicMock(model_id="test"),
     )
     pipeline.postgres.count_elements_by_revision.return_value = 1
     pipeline.qdrant.count_revision_points.side_effect = [1, 0]

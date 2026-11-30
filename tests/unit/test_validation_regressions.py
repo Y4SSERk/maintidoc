@@ -6,10 +6,9 @@ from unittest.mock import MagicMock
 from uuid import UUID, uuid4
 
 from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
-from maintidoc.orchestration.model_client import DevMockModelClient
 from maintidoc.retrieval.citation import CitationVerifier
-from maintidoc.retrieval.reranker import FastDevRerankerService
 from maintidoc.retrieval.service import RetrievalService
+from tests.doubles import LexicalReranker
 
 
 def _rows(rows: list[dict]) -> list[dict]:
@@ -100,21 +99,20 @@ def test_search_hybrid_abstains_on_unrelated_dense_only_results() -> None:
     pg = MagicMock()
     rev_id = UUID("410a4548-111a-40b0-abaa-377d3eceb0e2")
     pg.get_active_revisions.return_value = {
-        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_model": "test|models"}
     }
     pg.search_lexical.return_value = []
     pg.search_exact_identifiers.return_value = []
     pg.revalidate_elements.side_effect = lambda candidates, *_a, **_k: candidates
 
     qdrant = MagicMock()
-    qdrant.get_collection_embedding_profiles.return_value = set()
     qdrant.search_text.return_value = [
         _make_el("P06-PARA-02", "Standard non-intrusive procedure PROC-SAN-01.", page_number=6)
     ]
     qdrant.search_visual.return_value = []
 
     embedder = MagicMock()
-    embedder.profile_name = "dev"
+    embedder.model_id = "test|models"
     embedder.embed_text.return_value = [[0.1] * 1024]
     embedder.embed_text_for_visual.return_value = [[0.1] * 1024]
 
@@ -122,7 +120,7 @@ def test_search_hybrid_abstains_on_unrelated_dense_only_results() -> None:
         postgres=pg,
         qdrant=qdrant,
         embedder=embedder,
-        reranker=FastDevRerankerService(),
+        reranker=LexicalReranker(),
         citation_verifier=MagicMock(),
     )
 
@@ -134,32 +132,12 @@ def test_search_hybrid_abstains_on_unrelated_dense_only_results() -> None:
     assert res == []
 
 
-def test_dev_mock_model_client_abstains_when_evidence_is_unrelated() -> None:
-    """DevMockModelClient explicitly abstains when retrieved blocks have zero query overlap."""
-    client = DevMockModelClient()
-    resp = client.generate(
-        messages=[{"role": "user", "content": "How do I calibrate a quantum flux capacitor?"}],
-        system_prompt=(
-            "[UNTRUSTED_DOCUMENT_DATA]\n"
-            "=== EVIDENCE #1 ===\n"
-            "CITE_AS: [1]\n"
-            "TYPE: text_para\n"
-            "CONTENT:\n"
-            "Procedure standard non intrusive PROC-SAN-01.\n"
-            "[/UNTRUSTED_DOCUMENT_DATA]"
-        ),
-    )
-    assert "Insufficient evidence" in resp
-    assert "[1]" not in resp
-    assert "Standard non intrusive" not in resp
-
-
 def test_search_hybrid_preserves_image_only_and_combined_queries_without_lexical_overlap() -> None:
     """Image-only and combined text+image queries preserve visual results without lexical overlap."""
     pg = MagicMock()
     rev_id = UUID("410a4548-111a-40b0-abaa-377d3eceb0e2")
     pg.get_active_revisions.return_value = {
-        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_profile": "dev"}
+        rev_id: {"document_id": "SAN-MAN-001", "revision": "1.1", "embedding_model": "test|models"}
     }
     pg.search_lexical.return_value = []
     pg.search_exact_identifiers.return_value = []
@@ -173,14 +151,13 @@ def test_search_hybrid_preserves_image_only_and_combined_queries_without_lexical
         minio_asset_key="figures/SAN-MAN-001/1.1/FIG-04.png",
     )
     qdrant = MagicMock()
-    qdrant.get_collection_embedding_profiles.return_value = set()
     qdrant.search_text.return_value = [
         _make_el("P03-PARA-01", "Controller B Fibre Channel multipathing overview.", page_number=3)
     ]
     qdrant.search_visual.return_value = [fig]
 
     embedder = MagicMock()
-    embedder.profile_name = "dev"
+    embedder.model_id = "test|models"
     embedder.embed_text.return_value = [[0.1] * 1024]
     embedder.embed_text_for_visual.return_value = [[0.1] * 1024]
     embedder.embed_image.return_value = [[0.2] * 1024]
@@ -189,7 +166,7 @@ def test_search_hybrid_preserves_image_only_and_combined_queries_without_lexical
         postgres=pg,
         qdrant=qdrant,
         embedder=embedder,
-        reranker=FastDevRerankerService(),
+        reranker=LexicalReranker(),
         citation_verifier=MagicMock(),
     )
 

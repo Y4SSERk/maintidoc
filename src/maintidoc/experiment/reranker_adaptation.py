@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID
 
-from maintidoc.config import Profile, Settings, get_settings
+from maintidoc.config import Settings, get_settings
 
 logger = logging.getLogger(__name__)
 
@@ -82,13 +82,11 @@ def run_reranker_adaptation(
     no nDCG@5 regression on human-written questions.
     """
     from maintidoc.experiment.ablation import AblationRunner, MLflowExperimentLogger
-    from maintidoc.experiment.fine_tuning import TargetFineTuner
+    from maintidoc.experiment.fine_tuning import RerankerFineTuner
     from maintidoc.experiment.triplet_generator import TripletGenerator
     from maintidoc.storage.postgres import PostgresStorageAdapter
 
     cfg = settings or get_settings()
-    if cfg.maintidoc_profile != Profile.TARGET:
-        raise RuntimeError("Reranker fine-tuning needs the TARGET profile (real model weights).")
 
     pg = PostgresStorageAdapter(cfg)
     active = pg.get_active_revision(document_id)
@@ -104,7 +102,7 @@ def run_reranker_adaptation(
     final_dir = Path(cfg.finetuned_reranker_path)
     candidate = final_dir.with_name(f"{final_dir.name}.candidate")
     shutil.rmtree(candidate, ignore_errors=True)
-    tuner = TargetFineTuner(
+    tuner = RerankerFineTuner(
         model_name=cfg.reranker_model,
         output_dir=str(candidate),
         seed=seed,

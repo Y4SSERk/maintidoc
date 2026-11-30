@@ -11,21 +11,30 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
+import re
+import threading
 import time
 import uuid
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Annotated, Any
 
 from fastapi import Depends, FastAPI, File, Form, HTTPException, Request, UploadFile
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 from sqlalchemy import text
-from starlette.concurrency import run_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
 
 from maintidoc import __version__
-from maintidoc.application import Services, ask, build_services
+from maintidoc.application import (
+    Services,
+    ask,
+    ask_streaming,
+    build_services,
+    warm_up_models,
+)
 from maintidoc.config import get_settings
 from maintidoc.observability import METRICS, configure_logging
 from maintidoc.security.auth import AuthError, Principal
@@ -33,7 +42,8 @@ from maintidoc.security.auth import AuthError, Principal
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable
 
-    from starlette.responses import Response
+    from maintidoc.orchestration.graph import AssistantState
+    from maintidoc.retrieval.citation import CitationReport
 
 logger = logging.getLogger("maintidoc.api")
 
@@ -52,6 +62,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     # Admission control: queries beyond this many in flight are shed with 503 instead of
     # queueing in the worker pool (which would also starve /health).
     app.state.query_slots = asyncio.Semaphore(app.state.services.settings.max_concurrent_queries)
+    # Load the models in the background: the API (and /health) answers right away.
+    threading.Thread(
+        target=warm_up_models, args=(app.state.services,), name="model-warm-up", daemon=True
+    ).start()
     yield
 
 
@@ -139,6 +153,22 @@ class EvidenceOut(BaseModel):
     content_text: str
     score: float
     has_asset: bool
+    match_type: str = ""
+
+
+class CitationIssueOut(BaseModel):
+    citation: str
+    status: str
+    details: str
+
+
+class CitationReportOut(BaseModel):
+    is_valid: bool
+    total_citations: int
+    valid_count: int
+    invalid_count: int
+    invalid_citations: list[CitationIssueOut]
+    unsupported_claims: list[dict[str, Any]]
 
 
 class QueryResponse(BaseModel):
@@ -150,6 +180,8 @@ class QueryResponse(BaseModel):
     citation_status: str | None
     pending_approval: dict[str, Any] | None
     model_calls: int
+    refusal_reason: str = ""
+    citation_report: CitationReportOut | None = None
 
 
 class TicketProposal(BaseModel):
@@ -166,13 +198,25 @@ class TicketCreate(TicketProposal):
 # ------------------------------------------------------------------------------ endpoints
 
 
-def _index_profile_mismatches(svc: Services) -> list[str]:
-    """Active revisions whose embedding profile differs from this server's profile."""
-    expected = svc.settings.maintidoc_profile.value
+def _expected_embedding_model(svc: Services) -> str:
+    from maintidoc.ingestion.embedder import embedding_model_id
+
+    cfg = svc.settings
+    return embedding_model_id(
+        cfg.text_embedding_model,
+        cfg.visual_embedding_model,
+        cfg.text_embedding_revision,
+        cfg.visual_embedding_revision,
+    )
+
+
+def _index_model_mismatches(svc: Services) -> list[str]:
+    """Active revisions embedded by other models than the ones this server is configured with."""
+    expected = _expected_embedding_model(svc)
     return [
-        f"{info['document_id']} rev {info['revision']} ({info['embedding_profile']})"
+        f"{info['document_id']} rev {info['revision']} ({info.get('embedding_model')})"
         for info in svc.postgres.get_active_revisions().values()
-        if (info.get("embedding_profile") or "dev") != expected
+        if info.get("embedding_model") != expected
     ]
 
 
@@ -219,11 +263,11 @@ def health(
         except Exception:
             checks[name] = False
     if checks["postgres"]:
-        mismatched = _index_profile_mismatches(svc)
-        checks["index_profile"] = not mismatched
+        mismatched = _index_model_mismatches(svc)
+        checks["index_models"] = not mismatched
         if mismatched:
-            details["index_profile"] = {
-                "server_profile": svc.settings.maintidoc_profile.value,
+            details["index_models"] = {
+                "server_embedding_model": _expected_embedding_model(svc),
                 "mismatched_revisions": mismatched,
             }
     healthy = all(checks.values())
@@ -255,6 +299,11 @@ def login(body: LoginRequest, request: Request, svc: SvcDep) -> LoginResponse:
         client_ip = request.client.host if request.client else None
         token, p = svc.auth.login(body.username, body.password, client_ip)
     except AuthError as exc:
+        if "Too many failed attempts" in str(exc):
+            raise HTTPException(
+                429,
+                f"Too many failed attempts; locked for {svc.settings.login_lockout_minutes} minutes",
+            ) from exc
         raise HTTPException(401, "Invalid credentials") from exc
     return LoginResponse(
         token=token, username=p.username, role=p.role, access_groups=p.access_groups
@@ -295,6 +344,26 @@ def documents(user: UserDep, svc: SvcDep) -> list[dict[str, Any]]:
     ]
 
 
+@app.get("/documents/{document_id}/pdf")
+def document_pdf(document_id: str, user: UserDep, svc: SvcDep) -> Response:
+    """The source PDF of a document's active revision, only if the user may read the document."""
+    if not svc.postgres.get_active_revisions([document_id], user.access_groups):
+        raise HTTPException(404, "Document not found")
+    revision = svc.postgres.get_active_revision(document_id)
+    key = revision.get("minio_pdf_key") if revision else None
+    if not revision or not key:
+        raise HTTPException(404, "Document not found")
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", f"{document_id}-rev{revision['revision']}")
+    return Response(
+        content=svc.minio.download_bytes(str(key)),
+        media_type="application/pdf",
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_name}.pdf"',
+            "Cache-Control": "private, max-age=300",
+        },
+    )
+
+
 @app.post("/query", response_model=QueryResponse)
 async def query(
     request: Request,
@@ -306,6 +375,117 @@ async def query(
     images: Annotated[list[UploadFile] | None, File()] = None,
 ) -> QueryResponse:
     """Ask the assistant. Optional inspection photos (PNG/JPEG/WebP, <= 8 MB, max 3)."""
+    image_bytes = await _read_query_inputs(question, images)
+    slots = _query_slots(request)
+    try:
+        async with slots:
+            state = await run_in_threadpool(
+                ask, svc, user, question, equipment_id, image_bytes, document_ids or None
+            )
+    except AuthError as exc:
+        raise HTTPException(403, str(exc)) from exc
+    _raise_for_service_state(state)
+    return _query_response(state)
+
+
+@app.post("/query/stream")
+async def query_stream(
+    request: Request,
+    user: UserDep,
+    svc: SvcDep,
+    question: Annotated[str, Form(max_length=2000)] = "",
+    equipment_id: Annotated[str, Form(max_length=100)] = "",
+    document_ids: Annotated[list[str] | None, Form()] = None,
+    images: Annotated[list[UploadFile] | None, File()] = None,
+    query_id: Annotated[str | None, Form(max_length=64, pattern=r"^[A-Za-z0-9-]{8,64}$")] = None,
+) -> StreamingResponse:
+    """Ask the assistant and receive the answer as it is written (NDJSON, one event per line).
+
+    Events: {"type": "stage", "text": ...} as each workflow step starts (for a live progress
+    line), {"type": "draft"} when a generation starts (a citation repair starts a new one),
+    {"type": "token", "text": ...} as text arrives, then {"type": "final", ...} with the same
+    fields as /query, or {"type": "error", "status": ..., "detail": ...}. Draft text is NOT
+    verified: clients must show it as a draft and replace it with the final answer.
+
+    With a client-chosen `query_id`, `POST /query/{query_id}/cancel` stops the run; the stream
+    then ends with {"type": "cancelled"}. A client that disconnects also stops its run.
+    """
+    image_bytes = await _read_query_inputs(question, images)
+    eq_id = equipment_id.strip().upper()
+    # Checked before streaming starts, so that a refusal is a plain HTTP 403.
+    if eq_id and not user.can(eq_id, "read"):
+        raise HTTPException(403, f"No access to equipment {eq_id}")
+    slots = _query_slots(request)
+    cancel = threading.Event()
+    if query_id:
+        with _RUNNING_LOCK:
+            if query_id in _RUNNING:
+                raise HTTPException(409, "A query with this id is already running")
+            _RUNNING[query_id] = (user.user_id, cancel)
+
+    async def events() -> AsyncIterator[str]:
+        # The slot is taken inside the generator so it is always released, even if the
+        # client disconnects; a request racing past the check above waits for a slot.
+        await slots.acquire()
+        try:
+            stream = ask_streaming(
+                svc, user, question, equipment_id, image_bytes, document_ids or None, cancel
+            )
+            async for kind, payload in iterate_in_threadpool(stream):
+                if kind == "stage":
+                    yield _ndjson({"type": "stage", "text": payload})
+                elif kind == "draft":
+                    yield _ndjson({"type": "draft"})
+                elif kind == "token":
+                    yield _ndjson({"type": "token", "text": payload})
+                elif payload.get("cancelled"):
+                    yield _ndjson({"type": "cancelled"})
+                else:
+                    try:
+                        _raise_for_service_state(payload)
+                    except HTTPException as exc:
+                        yield _ndjson(
+                            {"type": "error", "status": exc.status_code, "detail": exc.detail}
+                        )
+                    else:
+                        final = _query_response(payload).model_dump(mode="json")
+                        yield _ndjson({"type": "final", **final})
+        except AuthError as exc:
+            yield _ndjson({"type": "error", "status": 403, "detail": str(exc)})
+        except Exception:
+            logger.exception("Streaming query failed")
+            yield _ndjson({"type": "error", "status": 500, "detail": "Internal error"})
+        finally:
+            cancel.set()  # a client that left early stops its run (no-op once it is done)
+            if query_id:
+                with _RUNNING_LOCK:
+                    _RUNNING.pop(query_id, None)
+            slots.release()
+
+    return StreamingResponse(events(), media_type="application/x-ndjson")
+
+
+# Streamed queries that their client can still stop: query_id -> (owner, cancel event).
+_RUNNING: dict[str, tuple[uuid.UUID, threading.Event]] = {}
+_RUNNING_LOCK = threading.Lock()
+
+
+@app.post("/query/{query_id}/cancel", status_code=204)
+def cancel_query(query_id: str, user: UserDep) -> None:
+    """Stop one of the caller's own running queries (the Stop button). 404 for any other id."""
+    with _RUNNING_LOCK:
+        running = _RUNNING.get(query_id)
+    if running is None or running[0] != user.user_id:
+        raise HTTPException(404, "No such running query")
+    running[1].set()
+
+
+def _ndjson(event: dict[str, Any]) -> str:
+    return json.dumps(event, ensure_ascii=False) + "\n"
+
+
+async def _read_query_inputs(question: str, images: list[UploadFile] | None) -> list[bytes]:
+    """Validate the uploaded photos and require a question or an image."""
     image_bytes: list[bytes] = []
     for upload in (images or [])[: MAX_IMAGES + 1]:
         if upload.content_type not in ALLOWED_IMAGE_TYPES:
@@ -318,20 +498,25 @@ async def query(
         raise HTTPException(413, f"At most {MAX_IMAGES} images")
     if not question.strip() and not image_bytes:
         raise HTTPException(422, "Provide a question or at least one image")
+    return image_bytes
+
+
+def _query_slots(request: Request) -> asyncio.Semaphore:
+    """Admission control: shed with 503 instead of queueing when every slot is taken."""
     slots: asyncio.Semaphore = request.app.state.query_slots
     if slots.locked():
         raise HTTPException(503, "Assistant busy, retry shortly", headers=_RETRY_AFTER)
-    try:
-        async with slots:
-            state = await run_in_threadpool(
-                ask, svc, user, question, equipment_id, image_bytes, document_ids or None
-            )
-    except AuthError as exc:
-        raise HTTPException(403, str(exc)) from exc
+    return slots
+
+
+def _raise_for_service_state(state: AssistantState) -> None:
     if state.get("overloaded"):
         raise HTTPException(503, "Assistant busy, retry shortly", headers=_RETRY_AFTER)
     if state.get("misconfigured"):
         raise HTTPException(503, f"Service misconfigured: {state.get('error_detail', '')}")
+
+
+def _query_response(state: AssistantState) -> QueryResponse:
     report = state.get("citation_report")
     tracker = state.get("budget_tracker")
     intent = state.get("intent")
@@ -349,6 +534,7 @@ async def query(
                 content_text=e.content_text,
                 score=e.score,
                 has_asset=bool(e.minio_asset_key),
+                match_type=e.match_type.value,
             )
             for e in state.get("retrieved_evidence", [])
         ],
@@ -356,12 +542,28 @@ async def query(
         citation_status=report.verification_status if report else None,
         pending_approval=state.get("pending_approval"),
         model_calls=tracker.current_calls if tracker else 0,
+        refusal_reason=str(state.get("refusal_reason") or ""),
+        citation_report=_citation_report_out(report) if report else None,
     )
 
 
-@app.get("/assets/{document_id}/{element_id}")
-def asset_url(document_id: str, element_id: str, user: UserDep, svc: SvcDep) -> dict[str, str]:
-    """Short-lived presigned URL for a figure, only if the element is visible to the user."""
+def _citation_report_out(report: CitationReport) -> CitationReportOut:
+    return CitationReportOut(
+        is_valid=report.is_valid,
+        total_citations=report.total_citations,
+        valid_count=report.valid_count,
+        invalid_count=report.invalid_count,
+        invalid_citations=[
+            CitationIssueOut(citation=r.citation, status=r.status, details=r.details)
+            for r in report.results
+            if not r.is_valid
+        ],
+        unsupported_claims=report.unsupported_claims,
+    )
+
+
+def _visible_asset_key(svc: Services, user: Principal, document_id: str, element_id: str) -> str:
+    """MinIO key of a figure in an active revision the user may read (404 otherwise)."""
     scope = svc.postgres.get_active_revisions([document_id], user.access_groups)
     with svc.postgres.engine.connect() as conn:
         key = conn.execute(
@@ -376,7 +578,53 @@ def asset_url(document_id: str, element_id: str, user: UserDep, svc: SvcDep) -> 
         ).scalar()
     if not key:
         raise HTTPException(404, "Asset not found")
+    return str(key)
+
+
+@app.get("/assets/{document_id}/{element_id}")
+def asset_url(document_id: str, element_id: str, user: UserDep, svc: SvcDep) -> dict[str, str]:
+    """Short-lived presigned URL for a figure, only if the element is visible to the user."""
+    key = _visible_asset_key(svc, user, document_id, element_id)
     return {"url": svc.minio.get_presigned_url(key, expires_seconds=300)}
+
+
+@app.get("/assets/{document_id}/{element_id}/image")
+def asset_image(document_id: str, element_id: str, user: UserDep, svc: SvcDep) -> Response:
+    """The figure itself (for clients that cannot reach MinIO directly, e.g. the web UI)."""
+    key = _visible_asset_key(svc, user, document_id, element_id)
+    data = svc.minio.download_bytes(key)
+    media = "image/jpeg" if key.lower().endswith((".jpg", ".jpeg")) else "image/png"
+    return Response(
+        content=data, media_type=media, headers={"Cache-Control": "private, max-age=300"}
+    )
+
+
+@app.get("/platform/status")
+def platform_status(user: UserDep, svc: SvcDep) -> dict[str, Any]:
+    """Active revisions the user may read, with their indexed vector counts, and the bucket."""
+    q = svc.qdrant
+    documents = [
+        {
+            "document_id": d["document_id"],
+            "title": d["title"],
+            "active_revision": d["revision"],
+            "revision_id": str(d["revision_id"]) if d["revision_id"] else None,
+            "text_vectors": q.count_revision_points(q.TEXT_COLLECTION, d["revision_id"])
+            if d["revision_id"]
+            else 0,
+            "visual_vectors": q.count_revision_points(q.VISUAL_COLLECTION, d["revision_id"])
+            if d["revision_id"]
+            else 0,
+        }
+        for d in svc.postgres.list_documents()
+        if set(d["access_groups"] or []) & set(user.access_groups)
+    ]
+    bucket = svc.minio.BUCKET_DOCUMENTS
+    return {
+        "documents": documents,
+        "bucket": bucket,
+        "bucket_exists": svc.minio.client.bucket_exists(bucket),
+    }
 
 
 @app.get("/equipment/{equipment_id}/history")

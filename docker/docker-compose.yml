@@ -12,13 +12,12 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-maintidoc}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_pg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-maintidoc}
     ports:
       - "127.0.0.1:${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./init-scripts:/docker-entrypoint-initdb.d:ro
     command: >
       postgres
         -c shared_buffers=128MB
@@ -44,7 +43,7 @@ services:
     restart: unless-stopped
     environment:
       # Every Qdrant request must carry this key (REST and gRPC).
-      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:-changeme_qdrant}
+      QDRANT__SERVICE__API_KEY: ${QDRANT_API_KEY:?set QDRANT_API_KEY in .env}
     ports:
       - "127.0.0.1:${QDRANT_PORT:-6333}:6333"
       - "127.0.0.1:6334:6334"
@@ -70,7 +69,7 @@ services:
     restart: unless-stopped
     environment:
       MINIO_ROOT_USER: ${MINIO_ACCESS_KEY:-maintidoc}
-      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:-changeme_minio}
+      MINIO_ROOT_PASSWORD: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
@@ -90,8 +89,12 @@ services:
 
   # ---------------------------------------------------------------------------
   # MLflow Tracking Server — backed by dedicated PostgreSQL DB + S3 Artifacts
+  # Opt-in (~1.5 GB RAM), only needed to log or browse experiments (`--mlflow`):
+  #   docker compose --profile experiment up -d mlflow     (stop it again: docker compose stop mlflow)
+  # Its runs are kept in PostgreSQL (mlflow_db) and MinIO while it is stopped.
   # ---------------------------------------------------------------------------
   mlflow:
+    profiles: ["experiment"]
     image: ghcr.io/mlflow/mlflow:v3.18.0-full
     container_name: maintidoc-mlflow
     restart: unless-stopped
@@ -104,12 +107,12 @@ services:
       POSTGRES_HOST: postgres
       POSTGRES_PORT: "5432"
       POSTGRES_USER: ${POSTGRES_USER:-maintidoc}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme_pg}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
       POSTGRES_DB: ${POSTGRES_DB:-maintidoc}
       MLFLOW_DB: mlflow_db
       MINIO_ENDPOINT: "http://minio:9000"
       AWS_ACCESS_KEY_ID: ${MINIO_ACCESS_KEY:-maintidoc}
-      AWS_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:-changeme_minio}
+      AWS_SECRET_ACCESS_KEY: ${MINIO_SECRET_KEY:?set MINIO_SECRET_KEY in .env}
       MLFLOW_S3_ENDPOINT_URL: "http://minio:9000"
       AWS_DEFAULT_REGION: "us-east-1"
       MLFLOW_ARTIFACTS_BUCKET: mlflow-artifacts
@@ -137,8 +140,6 @@ services:
     build:
       context: ..
       dockerfile: Dockerfile
-      args:
-        EXTRAS: ${API_EXTRAS:-}
     image: maintidoc-api:latest
     container_name: maintidoc-api
     restart: unless-stopped
@@ -158,19 +159,23 @@ services:
       QDRANT_HOST: qdrant
       QDRANT_PORT: "6333"
       MINIO_ENDPOINT: minio:9000
-      # The default image has no ML extras: run DEV unless built with
-      # --build-arg EXTRAS="--extra ml" and started with API_PROFILE=target.
-      MAINTIDOC_PROFILE: ${API_PROFILE:-dev}
       # Address(es) of your TLS reverse proxy, trusted for X-Forwarded-For.
       FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
       MLFLOW_TRACKING_URI: http://mlflow:5000
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL_DOCKER:-http://host.docker.internal:11434}
+      HF_HOME: /home/maintidoc/.cache/huggingface
+    volumes:
+      # Model weights (~8 GB) are downloaded once and kept across container rebuilds.
+      - hfcache:/home/maintidoc/.cache/huggingface
+      # Fine-tuned reranker promoted by `maintidoc finetune-reranker` (optional).
+      - ../models:/app/models:ro
     ports:
       - "${API_BIND_ADDRESS:-127.0.0.1}:8000:8000"
     deploy:
       resources:
         limits:
-          memory: 1G
+          # BGE-M3 + Jina CLIP v2 + BGE reranker on CPU (Ollama runs outside the container).
+          memory: 10G
 
   # ---------------------------------------------------------------------------
   # Retention purge (opt-in with the API): expired sessions, unused approvals, old audit
@@ -191,7 +196,6 @@ services:
       QDRANT_HOST: qdrant
       QDRANT_PORT: "6333"
       MINIO_ENDPOINT: minio:9000
-      MAINTIDOC_PROFILE: ${API_PROFILE:-dev}
     command: ["sh", "-c", "while true; do maintidoc purge; sleep ${PURGE_INTERVAL_SECONDS:-86400}; done"]
     healthcheck:
       disable: true
@@ -201,6 +205,7 @@ services:
           memory: 256M
 
 volumes:
+  hfcache:
   pgdata:
   qdrantdata:
   miniodata:

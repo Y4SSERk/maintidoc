@@ -6,10 +6,20 @@ import io
 from datetime import timedelta
 from pathlib import Path
 
+import urllib3
 from minio import Minio
 from minio.deleteobjects import DeleteObject
 
 from maintidoc.config import Settings, get_settings
+
+
+def _http_client() -> urllib3.PoolManager:
+    """Bounded waits and retries with backoff for transient errors (MinIO's default waits 5 min)."""
+    return urllib3.PoolManager(
+        timeout=urllib3.Timeout(connect=5, read=60),
+        retries=urllib3.Retry(total=3, backoff_factor=0.5, status_forcelist=[500, 502, 503, 504]),
+        maxsize=10,
+    )
 
 
 class MinIOStorageAdapter:
@@ -25,6 +35,7 @@ class MinIOStorageAdapter:
             access_key=self.settings.minio_access_key,
             secret_key=self.settings.minio_secret_key,
             secure=self.settings.minio_secure,
+            http_client=_http_client(),
         )
         self._ensured_buckets: set[str] = set()
 

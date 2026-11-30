@@ -7,14 +7,19 @@ audit journaling and metrics cannot diverge between clients.
 from __future__ import annotations
 
 import hashlib
+import logging
+import queue
+import threading
 import time
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from maintidoc.config import Settings, get_settings
+from maintidoc.inference import QUERY_CANCEL
 from maintidoc.mcp.server import MaintenanceMCPService
 from maintidoc.observability import METRICS
 from maintidoc.orchestration.graph import WorkflowOrchestrator
+from maintidoc.orchestration.model_client import TOKEN_SINK
 from maintidoc.security.approval import ApprovalManager
 from maintidoc.security.auth import AuthError, AuthService, audit
 from maintidoc.storage.minio import MinIOStorageAdapter
@@ -22,8 +27,12 @@ from maintidoc.storage.postgres import PostgresStorageAdapter
 from maintidoc.storage.qdrant import QdrantStorageAdapter
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
     from maintidoc.orchestration.graph import AssistantState
     from maintidoc.security.auth import Principal
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -56,6 +65,32 @@ def build_services(settings: Settings | None = None) -> Services:
     )
 
 
+def warm_up_models(svc: Services) -> None:
+    """Load the embedders, the reranker and the Ollama model before the first question.
+
+    Without this, the first user after a restart waits for several GB of weights to load.
+    Runs in a background thread at API startup; a query arriving meanwhile waits on the model
+    lock (bounded by its deadline). Failures are logged, not raised: the models then load on
+    first use, as before, and that query reports the real error.
+    """
+    retrieval = svc.orchestrator.retrieval
+    for name, component in (
+        ("embedder", retrieval.embedder),
+        ("reranker", retrieval.reranker),
+        ("ollama", svc.orchestrator.model_client),
+    ):
+        warm = getattr(component, "warm_up", None)
+        if warm is None:
+            continue
+        start = time.perf_counter()
+        try:
+            warm()
+        except Exception:
+            logger.exception("Warm-up of %s failed; it will load on first use", name)
+        else:
+            logger.info("Warm-up of %s done in %.1f s", name, time.perf_counter() - start)
+
+
 def ask(
     svc: Services,
     user: Principal,
@@ -86,7 +121,12 @@ def ask(
     elapsed = time.perf_counter() - start
     report = state.get("citation_report")
     intent = state.get("intent")
-    METRICS.observe_query(str(intent or "blocked"), elapsed, report.is_valid if report else None)
+    cancelled = bool(state.get("cancelled"))
+    METRICS.observe_query(
+        "cancelled" if cancelled else str(intent or "blocked"),
+        elapsed,
+        report.is_valid if report else None,
+    )
 
     with svc.postgres.engine.begin() as conn:
         # Minimal journaling: no free text, only a hash of the question for correlation.
@@ -103,7 +143,61 @@ def ask(
                 "images": len(imgs),
                 "evidence": len(state.get("retrieved_evidence", [])),
                 "generation_failed": bool(state.get("generation_failed")),
+                "cancelled": cancelled,
                 "duration_ms": round(elapsed * 1000),
             },
         )
     return state
+
+
+def ask_streaming(
+    svc: Services,
+    user: Principal,
+    question: str,
+    equipment_id: str = "",
+    images: list[bytes] | None = None,
+    document_ids: list[str] | None = None,
+    cancel: threading.Event | None = None,
+) -> Iterator[tuple[str, Any]]:
+    """Run `ask` and yield its answer as the model writes it.
+
+    Yields ("stage", label) as each workflow step starts (safety check, search, writing,
+    citation check), ("draft", "") when a generation starts (a citation repair starts a new draft),
+    ("token", text) for each piece of text, then ("final", state) once the workflow is done.
+    Drafts are UNVERIFIED: front-ends must label them so and replace them with the final
+    state's response, the only answer whose citations were checked. Exceptions raised by
+    `ask` (e.g. AuthError) are re-raised here.
+
+    Setting `cancel` stops the workflow at its next step or model token; the final state then
+    has ``cancelled`` set, and the query is still journaled and counted. The workflow runs in
+    its own thread: a consumer that stops early sets `cancel` (on close) so that the model is
+    not kept busy for nobody.
+    """
+    events: queue.Queue[tuple[str, Any]] = queue.Queue()
+    stop = cancel or threading.Event()
+
+    def sink(kind: str, text: str) -> None:
+        events.put((kind, text))
+
+    def worker() -> None:
+        token = TOKEN_SINK.set(sink)
+        cancel_token = QUERY_CANCEL.set(stop)
+        try:
+            events.put(("final", ask(svc, user, question, equipment_id, images, document_ids)))
+        except BaseException as exc:
+            events.put(("error", exc))
+        finally:
+            QUERY_CANCEL.reset(cancel_token)
+            TOKEN_SINK.reset(token)
+
+    threading.Thread(target=worker, name="ask-stream", daemon=True).start()
+    try:
+        while True:
+            kind, payload = events.get()
+            if kind == "error":
+                raise payload
+            yield kind, payload
+            if kind == "final":
+                return
+    finally:
+        stop.set()  # no-op once the workflow is done; stops it if the consumer left early

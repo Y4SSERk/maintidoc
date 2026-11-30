@@ -65,8 +65,8 @@ class DocumentIngestionPipeline:
         self.embedder = embedder or get_embedding_service(settings=self.settings)
 
     @property
-    def _profile(self) -> str:
-        return str(getattr(self.embedder, "profile_name", "dev"))
+    def _model_id(self) -> str:
+        return self.embedder.model_id
 
     def ingest(
         self,
@@ -229,7 +229,7 @@ class DocumentIngestionPipeline:
                 "equipment_type": equipment_family,
                 "content_text": chunk.content_text,
                 "content_hash": chunk.content_hash_sha256,
-                "embedding_profile": self._profile,
+                "embedding_model": self._model_id,
             }
             if chunk.element_type == ElementType.FIGURE:
                 payload |= {
@@ -306,7 +306,7 @@ class DocumentIngestionPipeline:
             visual_elements=visual_count,
             vector_count=total_vectors,
             minio_assets_verified=int(pdf_ok),
-            embedding_profile=self._profile,
+            embedding_model=self._model_id,
             errors=errors,
             warnings=warnings,
         )

@@ -36,10 +36,13 @@ ROLE_ACCESS_GROUPS: dict[str, list[str]] = {
 _SCRYPT_N, _SCRYPT_R, _SCRYPT_P = 2**14, 8, 1
 
 
+MIN_PASSWORD_LENGTH = 10
+
+
 def hash_password(password: str) -> str:
     """Return a self-describing scrypt hash: scrypt$n$r$p$salt$digest (base64)."""
-    if len(password) < 10:
-        raise ValueError("Password must be at least 10 characters.")
+    if len(password) < MIN_PASSWORD_LENGTH:
+        raise ValueError(f"Password must be at least {MIN_PASSWORD_LENGTH} characters.")
     salt = secrets.token_bytes(16)
     digest = hashlib.scrypt(
         password.encode(), salt=salt, n=_SCRYPT_N, r=_SCRYPT_R, p=_SCRYPT_P, dklen=32

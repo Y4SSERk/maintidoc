@@ -1,29 +1,27 @@
-"""Cross-encoder reranking services supporting dual profiles (BGE Reranker v2 M3 & fast dev)."""
+"""Cross-encoder reranking (BGE Reranker v2 M3, or a promoted fine-tuned checkpoint)."""
 
 from __future__ import annotations
 
 import logging
-import re
 from functools import lru_cache
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import MatchType, RetrievedElement
-from maintidoc.inference import model_slot
-from maintidoc.storage.postgres import extract_technical_identifiers
-from maintidoc.text_utils import STOPWORDS
+from maintidoc.inference import model_slot, raise_if_cancelled
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder
 
 logger = logging.getLogger(__name__)
 
+# Pairs scored per model call: small enough that a stop is noticed within about a second.
+_RERANK_CHUNK = 4
+
 
 class RerankerService(Protocol):
     """Protocol for scoring (query, candidate) pairs and selecting top passages."""
-
-    profile_name: str
 
     def rerank(
         self,
@@ -60,8 +58,6 @@ class NoOpRerankerService:
     preserving the exact rank order returned by Reciprocal Rank Fusion.
     """
 
-    profile_name: str = "none"
-
     def rerank(
         self,
         query: str,
@@ -72,81 +68,25 @@ class NoOpRerankerService:
         return candidates[:top_k]
 
 
-_STOPWORDS = STOPWORDS
-
-
-class FastDevRerankerService:
-    """Deterministic, CPU-only reranker for local development and CI testing.
-
-    Combines:
-    1. Normalized base retrieval / RRF score.
-    2. Exact technical identifier matching boost (e.g. AL-01, B03).
-    3. Content-token overlap (filtering stopwords).
-    """
-
-    profile_name: str = "dev"
-
-    def rerank(
-        self,
-        query: str,
-        candidates: list[RetrievedElement],
-        top_k: int = 3,
-    ) -> list[RetrievedElement]:
-        """Rerank candidates using deterministic lexical and identifier scoring."""
-        if not candidates:
-            return []
-
-        raw_tokens = re.findall(r"\w+", query.lower())
-        query_tokens = {t for t in raw_tokens if len(t) > 1 and t not in _STOPWORDS}
-        if not query_tokens:
-            query_tokens = set(raw_tokens)
-        query_tech_codes = set(extract_technical_identifiers(query))
-        max_base_score = max((cand.score for cand in candidates), default=1.0) or 1.0
-
-        scored: list[tuple[float, RetrievedElement]] = []
-        for cand in candidates:
-            cand_text = cand.content_text.lower()
-            cand_tokens = set(re.findall(r"\w+", cand_text))
-
-            # 1. Base score contribution normalized within candidate batch
-            base_contrib = (cand.score / max_base_score) * 0.4
-
-            # 2. Meaningful token overlap score
-            if query_tokens and cand_tokens:
-                overlap = len(query_tokens.intersection(cand_tokens)) / len(query_tokens)
-            else:
-                overlap = 0.0
-            overlap_contrib = overlap * 0.35
-
-            # 3. Exact technical identifier match boost
-            tech_match_contrib = 0.0
-            if query_tech_codes:
-                matched_codes = [c for c in query_tech_codes if c in cand.content_text.upper()]
-                if matched_codes:
-                    tech_match_contrib = 0.25 * (len(matched_codes) / len(query_tech_codes))
-
-            final_rerank_score = float(base_contrib + overlap_contrib + tech_match_contrib)
-            scored.append((final_rerank_score, cand))
-
-        # Sort descending by rerank score, breaking ties by page and element_id
-        scored.sort(key=lambda pair: (-pair[0], pair[1].page_number, pair[1].element_id))
-
-        top_candidates = scored[:top_k]
-
-        return _as_reranked(top_candidates)
-
-
 class SentenceTransformerRerankerService:
     """Production cross-encoder reranker using BAAI/bge-reranker-v2-m3.
 
     Accepts either a HuggingFace model id or a local directory path so that
-    a fine-tuned checkpoint produced by TargetFineTuner can be loaded directly.
+    a fine-tuned checkpoint produced by RerankerFineTuner can be loaded directly.
     """
 
-    profile_name: str = "target"
-
-    def __init__(self, model_name_or_path: str = "BAAI/bge-reranker-v2-m3") -> None:
+    def __init__(
+        self,
+        model_name_or_path: str = "BAAI/bge-reranker-v2-m3",
+        max_length: int = 512,
+        revision: str = "",
+    ) -> None:
         self.model_name_or_path = model_name_or_path
+        # Pinned Hugging Face commit (ignored for a local checkpoint directory).
+        self.revision = revision or None
+        # Tokens per (query, passage) pair. bge-reranker-v2-m3 accepts up to 8192, but CPU cost
+        # grows with length and chunks are capped at 1500 characters (~400-500 tokens).
+        self.max_length = max_length
         self._model: CrossEncoder | None = None
 
     @property
@@ -156,8 +96,14 @@ class SentenceTransformerRerankerService:
             if self._model is None:
                 from sentence_transformers import CrossEncoder
 
-                self._model = CrossEncoder(self.model_name_or_path)
+                self._model = CrossEncoder(
+                    self.model_name_or_path, max_length=self.max_length, revision=self.revision
+                )
             return self._model
+
+    def warm_up(self) -> None:
+        """Load the cross-encoder now instead of on the first query."""
+        _ = self.model
 
     def rerank(
         self,
@@ -173,13 +119,18 @@ class SentenceTransformerRerankerService:
         # predict() with a broad invariant union that a list of str tuples cannot match.
         pairs: list[Any] = [(query, cand.content_text) for cand in candidates]
         model = self.model
-        with model_slot():
-            raw_scores: Any = model.predict(pairs)
+        # Scored a few pairs at a time (same scores): on CPU the whole list can take tens of
+        # seconds, and a stopped request must not wait for all of it.
+        raw_scores: list[float] = []
+        for start in range(0, len(pairs), _RERANK_CHUNK):
+            raise_if_cancelled()
+            with model_slot():
+                chunk: Any = model.predict(pairs[start : start + _RERANK_CHUNK])
+            raw_scores.extend(float(s) for s in chunk)
 
         scored: list[tuple[float, RetrievedElement]] = []
         for idx, cand in enumerate(candidates):
-            score = float(raw_scores[idx])
-            scored.append((score, cand))
+            scored.append((raw_scores[idx], cand))
 
         scored.sort(key=lambda pair: (-pair[0], pair[1].page_number, pair[1].element_id))
         top_candidates = scored[:top_k]
@@ -194,8 +145,6 @@ class FineTunedRerankerService:
     checkpoint directory does not exist or cannot be loaded, the service falls
     back to the pretrained base model and logs a warning.
     """
-
-    profile_name: str = "finetuned"
 
     def __init__(
         self,
@@ -250,6 +199,10 @@ class FineTunedRerankerService:
                 self.is_fallback = True
         return self._delegate
 
+    def warm_up(self) -> None:
+        """Load the checkpoint (or the fallback) now instead of on the first query."""
+        self.delegate.warm_up()
+
     def rerank(
         self,
         query: str,
@@ -262,22 +215,14 @@ class FineTunedRerankerService:
 
 def get_reranker_service(
     settings: Settings | None = None,
-    prefer_dev: bool | None = None,
     checkpoint_path: str | None = None,
 ) -> RerankerService:
-    """Factory creating the appropriate reranker service based on profile settings.
+    """Shared reranker: an explicit checkpoint, else a promoted fine-tuned one, else pretrained.
 
-    Args:
-        settings: Application settings (resolved from environment if None).
-        prefer_dev: Override profile detection; True forces FastDevRerankerService.
-        checkpoint_path: Optional path to a fine-tuned checkpoint directory.
-            When provided (and prefer_dev is False), returns FineTunedRerankerService
-            which loads the checkpoint with graceful fallback to the pretrained model.
+    `checkpoint_path` returns a FineTunedRerankerService (falls back to the pretrained model
+    if the checkpoint cannot be loaded).
     """
     cfg = settings or get_settings()
-    use_dev = prefer_dev if prefer_dev is not None else (cfg.maintidoc_profile.value == "dev")
-    if use_dev:
-        return FastDevRerankerService()
     if checkpoint_path:
         return FineTunedRerankerService(
             checkpoint_path=checkpoint_path, fallback_model=cfg.reranker_model
@@ -287,11 +232,11 @@ def get_reranker_service(
     finetuned = Path(cfg.finetuned_reranker_path)
     if (finetuned / "config.json").is_file():
         logger.info("Using fine-tuned reranker from %s", finetuned)
-        return _shared_reranker(str(finetuned))
-    return _shared_reranker(cfg.reranker_model)
+        return _shared_reranker(str(finetuned), "")
+    return _shared_reranker(cfg.reranker_model, cfg.reranker_revision)
 
 
 @lru_cache(maxsize=2)
-def _shared_reranker(model_name: str) -> SentenceTransformerRerankerService:
-    """One loaded cross-encoder per model name per process."""
-    return SentenceTransformerRerankerService(model_name)
+def _shared_reranker(model_name: str, revision: str) -> SentenceTransformerRerankerService:
+    """One loaded cross-encoder per model (and pinned commit) per process."""
+    return SentenceTransformerRerankerService(model_name, revision=revision)

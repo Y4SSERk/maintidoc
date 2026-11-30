@@ -4,20 +4,34 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock
+from uuid import uuid4
 
 import pytest
 
-from maintidoc.config import Profile, Settings
+from maintidoc.config import Settings
+from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.orchestration.graph import AssistantState, WorkflowOrchestrator
 from maintidoc.orchestration.model_client import BudgetTracker
 
+EVIDENCE = RetrievedElement(
+    element_id="P05-TAB01-R01",
+    revision_id=uuid4(),
+    document_id="SAN-MAN-001",
+    page_number=5,
+    content_text="Code: AL-01 | Chemin FC degrade",
+    element_type=ElementType.TABLE_ROW,
+    score=1.0,
+    match_type=MatchType.HYBRID,
+    content_hash_sha256="h",
+)
+
 
 def _build_orchestrator() -> WorkflowOrchestrator:
-    """Create a WorkflowOrchestrator with DEV profile (max 2 LLM calls/query) and mocked backends."""
-    settings = Settings(maintidoc_profile=Profile.DEV)
+    """Create a WorkflowOrchestrator capped at 2 model calls per query, with mocked backends."""
+    settings = Settings(max_model_calls=2)
 
     retrieval = MagicMock()
-    retrieval.search_hybrid.return_value = []
+    retrieval.search_hybrid.return_value = [EVIDENCE]
     retrieval.format_context.return_value = "[UNTRUSTED_DOCUMENT_DATA]\n[/UNTRUSTED_DOCUMENT_DATA]"
     retrieval.verify_citations.return_value = None
 
@@ -47,14 +61,14 @@ def test_multiple_sequential_queries_succeed_beyond_dev_limit() -> None:
 
 
 def test_single_query_enforces_two_call_limit() -> None:
-    """A single query execution still enforces the 2-call DEV limit and rejects a 3rd call."""
+    """A single query execution enforces the 2-call limit and rejects a 3rd call."""
     orch = _build_orchestrator()
-    tracker = BudgetTracker(max_calls=orch.settings.effective_max_model_calls)
+    tracker = BudgetTracker(max_calls=orch.settings.max_model_calls)
     assert tracker.max_calls == 2
 
     state: AssistantState = {
         "query": "Alert AL-01",
-        "retrieved_evidence": [],
+        "retrieved_evidence": [EVIDENCE],
         "mcp_history": [],
         "budget_tracker": tracker,
     }
