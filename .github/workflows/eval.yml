@@ -37,7 +37,7 @@ jobs:
           QDRANT__SERVICE__API_KEY: ci_qdrant_key
         ports: ["6333:6333"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Start MinIO-compatible object storage
         run: |
           docker run -d --name minio -p 9000:9000 \
