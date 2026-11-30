@@ -51,7 +51,7 @@ def test_validate_uploaded_images_rejects_invalid_extension_size_and_corrupt() -
     assert len(errors) == 4
     assert "Unsupported file type" in errors[0]
     assert "empty" in errors[1]
-    assert "10 MB" in errors[2]
+    assert "8 MB" in errors[2]  # the API's per-image limit
     assert "Invalid or corrupted" in errors[3]
 
 

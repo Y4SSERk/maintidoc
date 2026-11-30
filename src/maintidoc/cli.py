@@ -14,19 +14,31 @@ from __future__ import annotations
 import argparse
 import getpass
 import json
+import os
 import sys
 
 
 def _cmd_set_password(args: argparse.Namespace) -> int:
-    from maintidoc.security.auth import AuthService
+    from maintidoc.security.auth import MIN_PASSWORD_LENGTH, AuthService
 
-    pwd = getpass.getpass(f"New password for {args.username}: ")
-    if pwd != getpass.getpass("Repeat: "):
-        print("Passwords differ.", file=sys.stderr)
-        return 1
-    AuthService().set_password(args.username, pwd)
-    print(f"Password updated for {args.username}.")
-    return 0
+    for attempt in range(3):
+        if attempt:
+            print("Try again.", file=sys.stderr)
+        pwd = getpass.getpass(f"New password for {args.username}: ")
+        if len(pwd) < MIN_PASSWORD_LENGTH:
+            print(
+                f"Too short: use at least {MIN_PASSWORD_LENGTH} characters ({len(pwd)} entered).",
+                file=sys.stderr,
+            )
+            continue
+        if pwd != getpass.getpass("Repeat: "):
+            print("The two passwords differ.", file=sys.stderr)
+            continue
+        AuthService().set_password(args.username, pwd)
+        print(f"Password updated for {args.username}.")
+        return 0
+    print("Password not changed.", file=sys.stderr)
+    return 1
 
 
 def _cmd_ingest(args: argparse.Namespace) -> int:
@@ -172,7 +184,34 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(func=_cmd_mcp)
 
     args = parser.parse_args(argv)
-    return int(args.func(args))
+    from maintidoc.security.auth import AuthError
+
+    try:
+        return int(args.func(args))
+    except KeyboardInterrupt:
+        print("\nCancelled.", file=sys.stderr)
+        return 130
+    except (AuthError, ValueError, FileNotFoundError, RuntimeError) as exc:
+        # Expected, user-facing failures (bad input, unknown user, missing file, service
+        # down, missing settings): one readable line. MAINTIDOC_DEBUG=1 shows the traceback.
+        if os.environ.get("MAINTIDOC_DEBUG") == "1":
+            raise
+        print(f"error: {_first_line(exc)}", file=sys.stderr)
+        return 1
+
+
+def _first_line(exc: BaseException) -> str:
+    """A one-line message; settings validation errors list each problem by field."""
+    from pydantic import ValidationError
+
+    if isinstance(exc, ValidationError):
+        parts = []
+        for err in exc.errors():
+            field = ".".join(str(p) for p in err["loc"])
+            msg = str(err["msg"]).removeprefix("Value error, ")
+            parts.append(f"{field.upper()}: {msg}" if field else msg)
+        return "invalid settings (.env): " + "; ".join(parts)
+    return str(exc).strip() or type(exc).__name__
 
 
 if __name__ == "__main__":

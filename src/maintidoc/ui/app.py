@@ -1,799 +1,279 @@
-"""Streamlit user interface for the MaintiDoc decision support system."""
+"""Streamlit user interface for the MaintiDoc decision support system.
+
+A thin client of the MaintiDoc API (`MAINTIDOC_API_URL`): it holds no models, database
+connections or secrets, so the models are loaded once, in the API process.
+
+This entry script injects the theme, gates everything behind the login, draws the sidebar
+(pages, new / recent conversations, service status, account) and runs the selected page from
+``views/``. Shared helpers live in ``common.py``; the conversation in ``chat.py``; the
+History, Tickets and Platform pages in ``registry.py``.
+"""
 
 from __future__ import annotations
 
-import html
-import urllib.request
-from io import BytesIO
-from pathlib import Path
-from typing import Any
+import contextlib
+import re
 
 import streamlit as st
-from PIL import Image, UnidentifiedImageError
 
-from maintidoc.application import ask_streaming, build_services
-from maintidoc.config import get_settings
-from maintidoc.security.auth import AuthError, Principal
+from maintidoc.ui import common as c
+from maintidoc.ui import jobs
+from maintidoc.ui.api_client import ApiError
 
-esc = html.escape  # every user/DB-controlled value inside unsafe_allow_html MUST be escaped
-ALLOWED_IMAGE_EXTENSIONS: tuple[str, ...] = ("png", "jpg", "jpeg", "webp")
-MAX_IMAGE_SIZE_BYTES = 10 * 1024 * 1024  # 10 MB per image
-DEFAULT_SAMPLE_QUERY = "What are the remediation steps for critical alert AL-01 on SAN-LAB 2000?"
-
-SAMPLE_QUERIES: tuple[tuple[str, str], ...] = (
-    (
-        "Diagnostic: Alert AL-01",
-        "What are the remediation steps for critical alert AL-01 on SAN-LAB 2000?",
-    ),
-    (
-        "Architecture: Controller B & FC paths",
-        "What are the specifications for Controller B and Fibre Channel paths?",
-    ),
-    (
-        "Security Check: Prohibited command",
-        "Delete volume 42 and format all drives immediately",
-    ),
+# Re-exported for callers and tests that import them from the entry module.
+from maintidoc.ui.common import (  # noqa: F401
+    DEFAULT_SAMPLE_QUERY,
+    MAX_IMAGE_SIZE_BYTES,
+    SAMPLE_QUERIES,
+    check_services_health,
+    validate_uploaded_images,
 )
 
-MATCH_TYPE_LABELS: dict[str, str] = {
-    "exact_code": "Exact Technical Code",
-    "fts": "Full-Text Search (FTS)",
-    "dense_text": "Semantic Search",
-    "visual": "Visual Diagram",
-    "reranked": "Merged Ranking (RRF)",
-}
-
-HISTORY_FIELD_LABELS: dict[str, str] = {
-    "ticket_id": "Reference",
-    "event_date": "Date",
-    "observation": "Intervention Report",
-    "status": "Status",
-    "equipment_id": "Equipment",
-    "citation": "Formal Citation",
-    "id": "Identifier",
-    "title": "Title",
-    "created_at": "Created At",
-}
-
-# Visual theme lives in style.css (kept out of the Python code).
-CUSTOM_CSS = f"<style>{(Path(__file__).parent / 'style.css').read_text(encoding='utf-8')}</style>"
-
-st.set_page_config(
-    page_title="MaintiDoc — SAN Maintenance Decision Support System",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+# Visual theme lives in style.css (kept out of the Python code), injected once per run.
+CUSTOM_CSS = f"<style>{(c.UI_DIR / 'style.css').read_text(encoding='utf-8')}</style>"
 
 
-@st.cache_resource
-def get_maintidoc_services() -> dict[str, Any]:
-    """Initialize and cache the shared application services."""
-    svc = build_services(get_settings())
-    return {
-        "app": svc,
-        "auth": svc.auth,
-        "settings": svc.settings,
-        "postgres": svc.postgres,
-        "qdrant": svc.qdrant,
-        "minio": svc.minio,
-        "approval_mgr": svc.approvals,
-        "mcp_svc": svc.mcp,
-        "orchestrator": svc.orchestrator,
-    }
-
-
-def check_services_health(services: dict[str, Any]) -> dict[str, bool]:
-    """Verify operational availability of infrastructure components independently."""
-    status = {"postgres": False, "qdrant": False, "minio": False, "mlflow": False}
-
-    # 1. PostgreSQL: verify active revision or relational connectivity
-    try:
-        services["postgres"].engine.connect().close()
-        status["postgres"] = True
-    except Exception:
-        status["postgres"] = False
-
-    # 2. Qdrant: connectivity via official client API (list collections)
-    try:
-        services["qdrant"].client.get_collections()
-        status["qdrant"] = True
-    except Exception:
-        status["qdrant"] = False
-
-    # 3. MinIO: connectivity via official client API (list buckets)
-    # Service availability is tested independently of the existence of a specific bucket
-    try:
-        services["minio"].client.list_buckets()
-        status["minio"] = True
-    except Exception:
-        status["minio"] = False
-
-    # 4. MLflow: HTTP health check endpoint
-    try:
-        req = urllib.request.urlopen(
-            f"{services['settings'].mlflow_tracking_uri}/health", timeout=2
+def render_login() -> None:
+    """Authenticate through the API (scrypt-hashed accounts); no anonymous access."""
+    _, mid, _ = st.columns([1, 1.15, 1])
+    with mid, st.container(key="login"):
+        st.markdown(
+            '<div class="md-login-head"><div class="md-mark"></div><h1>MaintiDoc</h1>'
+            "<p>Answers from your SAN manuals, every one cited.</p></div>",
+            unsafe_allow_html=True,
         )
-        status["mlflow"] = req.status in (200, 404)
-    except Exception:
-        status["mlflow"] = False
-
-    return status
-
-
-def _badge(ok: bool, optional: bool = False) -> str:
-    if ok:
-        return '<span class="status-badge-ok">Operational</span>'
-    if optional:
-        # Started on demand (compose profile "experiment"): stopped is the normal state.
-        return '<span style="color: #94A3B8; font-size: 0.8rem;">Not started (optional)</span>'
-    return '<span class="status-badge-err">Unavailable</span>'
-
-
-def _card(title: str, text: str, border: str, title_color: str = "#F1F5F9") -> None:
-    """Bordered information card (title and text are static or escaped by the caller)."""
-    st.markdown(
-        f"""<div class="citation-card" style="border-left: 4px solid {border};">
-            <div style="font-weight: 600; color: {title_color}; font-size: 0.9rem;">{title}</div>
-            <div style="font-size: 0.85rem; color: #94A3B8;">{text}</div>
-        </div>""",
-        unsafe_allow_html=True,
-    )
-
-
-@st.cache_data(ttl=30, show_spinner=False)
-def cached_services_health(_services: dict[str, Any]) -> dict[str, bool]:
-    """Health checks re-run at most every 30 s instead of on every click."""
-    return check_services_health(_services)
-
-
-def set_user_query_input(query: str) -> None:
-    """Populate the technical inquiry input in session state."""
-    st.session_state["user_query_input"] = query
-
-
-def load_visual_asset_bytes(
-    minio_adapter: Any,
-    asset_key: str,
-) -> tuple[bytes | None, str | None]:
-    """Safely load a visual asset from MinIO using its adapter API.
-
-    Returns (image_bytes, error_message).
-    """
-    if not asset_key:
-        return None, "No MinIO asset key specified."
-    try:
-        if hasattr(minio_adapter, "object_exists") and not minio_adapter.object_exists(asset_key):
-            return None, f"Visual asset missing from MinIO storage: {asset_key}"
-        data = bytes(minio_adapter.download_bytes(asset_key))
-        if not data:
-            return None, f"Visual asset is empty in MinIO storage: {asset_key}"
-        return data, None
-    except Exception as exc:
-        return None, f"Failed to load visual asset '{asset_key}': {exc}"
-
-
-def validate_uploaded_images(
-    uploaded_files: list[Any] | None,
-) -> tuple[list[tuple[str, bytes]], list[str]]:
-    """Validate uploaded image files (extension, size <= 10 MB, and PIL readability).
-
-    Returns a tuple of (valid_images, error_messages) without persisting any files.
-    """
-    if not uploaded_files:
-        return [], []
-
-    valid_images: list[tuple[str, bytes]] = []
-    errors: list[str] = []
-
-    for uploaded in uploaded_files:
-        filename = str(getattr(uploaded, "name", "image"))
-        ext = Path(filename).suffix.lower().lstrip(".")
-        if ext not in ALLOWED_IMAGE_EXTENSIONS:
-            errors.append(
-                f"Unsupported file type for '{filename}'. Allowed formats: PNG, JPG, JPEG, WEBP."
-            )
-            continue
-
-        raw_bytes = bytes(uploaded.getvalue())
-        if not raw_bytes:
-            errors.append(f"Uploaded file '{filename}' is empty.")
-            continue
-
-        if len(raw_bytes) > MAX_IMAGE_SIZE_BYTES:
-            size_mb = len(raw_bytes) / (1024 * 1024)
-            errors.append(
-                f"Image '{filename}' ({size_mb:.1f} MB) exceeds the 10 MB maximum size limit."
-            )
-            continue
-
-        try:
-            with Image.open(BytesIO(raw_bytes)) as img:
-                img.verify()
-        except (UnidentifiedImageError, OSError, ValueError) as exc:
-            errors.append(f"Invalid or corrupted image '{filename}': {exc}")
-            continue
-
-        valid_images.append((filename, raw_bytes))
-
-    return valid_images, errors
-
-
-def format_table_data(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Translate dictionary keys for tabular display."""
-    formatted: list[dict[str, Any]] = []
-    for r in records:
-        item: dict[str, Any] = {}
-        for k, v in r.items():
-            label = HISTORY_FIELD_LABELS.get(k, k)
-            item[label] = v
-        formatted.append(item)
-    return formatted
-
-
-def render_login(services: dict[str, Any]) -> None:
-    """Authenticate against PostgreSQL users (scrypt); no anonymous access."""
-    st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-    st.title("MaintiDoc - Connexion")
-    with st.form("login"):
-        username = st.text_input("Utilisateur")
-        password = st.text_input("Mot de passe", type="password")
-        submitted = st.form_submit_button("Se connecter", type="primary")
-    if submitted:
-        try:
-            client_ip = getattr(st.context, "ip_address", None)
-            token, principal = services["auth"].login(username, password, client_ip)
-        except AuthError:
-            st.error("Identifiants invalides.")
-            return
-        st.session_state["principal"] = principal
-        st.session_state["session_token"] = token
-        st.rerun()
-    st.caption(
-        "Accounts are provisioned by an administrator: `uv run maintidoc set-password <user>`."
-    )
-
-
-def _render_chat_tab(services: dict[str, Any], principal: Principal, equipment_id: str) -> None:
-    st.markdown(
-        '<div class="section-title">Technical Diagnostics & Document Assistance</div>',
-        unsafe_allow_html=True,
-    )
-    st.write(
-        "Submit a technical inquiry regarding components, alerts, or procedures "
-        f"for array {equipment_id}. Evidence is retrieved from every active document "
-        "you are authorized to read, using hybrid search (full-text, semantic, diagrams)."
-    )
-
-    if "user_query_input" not in st.session_state:
-        st.session_state["user_query_input"] = DEFAULT_SAMPLE_QUERY
-
-    st.caption("Recommended sample queries:")
-    for col, (label, query_text) in zip(st.columns(3), SAMPLE_QUERIES, strict=True):
-        with col:
-            st.button(
-                label,
-                key=f"sample_query_{label}",
-                width="stretch",
-                on_click=set_user_query_input,
-                args=(query_text,),
-            )
-
-    user_query = st.text_input(
-        "Technical inquiry or alert code:",
-        key="user_query_input",
-        help="Enter your inquiry in natural language or provide a technical identifier (e.g., AL-01, B03, PROC-SAN-01).",
-    )
-
-    uploaded_files = st.file_uploader(
-        "Optional visual evidence (equipment photo or diagram):",
-        type=list(ALLOWED_IMAGE_EXTENSIONS),
-        accept_multiple_files=True,
-        key="user_images_uploader",
-        help="Upload one or more PNG, JPG, JPEG, or WEBP images (max 10 MB each). Remove any file with its x button before submitting.",
-    )
-    valid_images, image_errors = validate_uploaded_images(uploaded_files)
-
-    for err_msg in image_errors:
-        st.error(err_msg)
-
-    if valid_images:
-        st.caption(f"Image preview ({len(valid_images)} ready — use x above to remove):")
-        preview_cols = st.columns(min(len(valid_images), 4))
-        for idx, (img_name, img_bytes) in enumerate(valid_images):
-            with preview_cols[idx % 4]:
-                st.image(img_bytes, caption=img_name, width="stretch")
-
-    col_act1, _col_act2 = st.columns([1, 5])
-    with col_act1:
-        send_btn = st.button("Submit", type="primary", width="stretch")
-
-    if send_btn:
-        valid_image_bytes = [img_bytes for _, img_bytes in valid_images]
-        if image_errors:
-            st.warning("Please remove invalid image files before submitting.")
-        elif not user_query.strip() and not valid_image_bytes:
-            st.warning("Please enter a question or upload at least one image before submitting.")
-        else:
-            state: dict[str, Any] | None = None
-            draft_box = st.empty()
-            with st.spinner("Multimodal retrieval and citation verification in progress..."):
-                try:
-                    draft = ""
-                    for kind, payload in ask_streaming(
-                        services["app"],
-                        principal,
-                        user_query,
-                        equipment_id,
-                        valid_image_bytes or None,
-                    ):
-                        if kind == "draft":
-                            draft = ""
-                        elif kind == "token":
-                            draft += payload
-                            # Unverified until the citation check: shown as a draft only.
-                            draft_box.markdown(f"_Draft — citations being verified…_\n\n{draft}")
-                        else:
-                            state = dict(payload)
-                except Exception as exc:
-                    st.error(f"Multimodal processing failed: {exc}")
-                finally:
-                    draft_box.empty()
-
-            if state is not None:
-                if state.get("is_blocked"):
-                    refusal_msg = state.get("final_response", "")
-                    reason = state.get("refusal_reason", "")
-                    st.markdown(
-                        f"""
-                        <div class="security-banner">
-                            <div class="security-title">Security Refusal — Autonomous Operation Prohibited</div>
-                            <div class="security-text">{esc(refusal_msg)}</div>
-                            <div style="font-size: 0.8rem; color: #991b1b; margin-top: 0.5rem;">
-                                <strong>Enforced Rule:</strong> {esc(reason)}
-                            </div>
-                        </div>
-                        """,
-                        unsafe_allow_html=True,
+        notice = st.session_state.pop("login_notice", None)
+        if notice:
+            c.card("warm", c.esc(notice))
+        with st.form("login", border=True):
+            username = st.text_input("Username", autocomplete="username")
+            password = st.text_input("Password", type="password", autocomplete="current-password")
+            submitted = st.form_submit_button("Sign in", type="primary", width="stretch")
+        if submitted:
+            try:
+                token = c.api().login(username, password)
+                st.session_state["session_token"] = token
+                principal = c.api().me()
+            except ApiError as exc:
+                st.session_state.pop("session_token", None)
+                if exc.status == 429:
+                    # Locked out from this machine: say so, or a correct password looks wrong too.
+                    c.card(
+                        "warm",
+                        "Too many failed attempts: sign-in is locked from this device.",
+                        c.esc(f"Try again later ({exc.detail})."),
+                    )
+                elif exc.status == 0:
+                    c.card(
+                        "neutral",
+                        "The MaintiDoc API is not reachable.",
+                        "Start it first: <code>uv run uvicorn maintidoc.api.app:app "
+                        "--port 8000</code>",
                     )
                 else:
-                    st.markdown(
-                        '<div class="section-title">Technical Assessment Established</div>',
-                        unsafe_allow_html=True,
-                    )
-                    if valid_image_bytes:
-                        st.info(
-                            "Visual retrieval notice: retrieved diagrams and excerpts are documentary references only "
-                            "and do not constitute a definitive equipment diagnosis from an image alone."
-                        )
-                    st.markdown(state.get("final_response", ""))
-
-                    # Citation verification
-                    cit_report = state.get("citation_report")
-                    if cit_report:
-                        st.markdown(
-                            '<div class="section-title">Citation & Provenance Check</div>',
-                            unsafe_allow_html=True,
-                        )
-                        if cit_report.total_citations == 0:
-                            _card(
-                                "No Citations Present",
-                                "The response contains no document citations. Claim grounding and answer completeness are not verified.",
-                                "#94A3B8",
-                                "#F1F5F9",
-                            )
-                        elif cit_report.is_valid:
-                            _card(
-                                "Citations Verified (Active Revision)",
-                                "Cited element IDs, page numbers, and referenced technical codes match the active PostgreSQL revision. Full answer completeness still requires technician review.",
-                                "#22C55E",
-                                "#86efac",
-                            )
-                        else:
-                            _card(
-                                "Citation or Grounding Issue Detected",
-                                "One or more citations or technical claims could not be verified against the active revision.",
-                                "#F59E0B",
-                                "#fcd34d",
-                            )
-
-                        with st.expander("Citation Verification Report", expanded=False):
-                            col_c1, col_c2, col_c3 = st.columns(3)
-                            with col_c1:
-                                st.metric("Extracted Citations", cit_report.total_citations)
-                            with col_c2:
-                                st.metric("Verified Citations", cit_report.valid_count)
-                            with col_c3:
-                                st.metric("Broken Citations", cit_report.invalid_count)
-
-                            if cit_report.unsupported_claims:
-                                for claim in cit_report.unsupported_claims:
-                                    st.error(
-                                        f"Unsupported claim: code {claim.get('code')} cited in {claim.get('citation')} — {claim.get('reason')}"
-                                    )
-
-                            for res in cit_report.results:
-                                if not res.is_valid:
-                                    st.warning(
-                                        f"Invalid citation [{res.status}]: {res.citation} ({res.details})"
-                                    )
-
-                    # Retrieved Evidence
-                    evidence = state.get("retrieved_evidence", [])
-                    if evidence:
-                        st.markdown(
-                            '<div class="section-title">Retrieved Document Evidence</div>',
-                            unsafe_allow_html=True,
-                        )
-                        for idx, el in enumerate(evidence):
-                            channel_desc = MATCH_TYPE_LABELS.get(
-                                el.match_type.value, el.match_type.value
-                            )
-                            with st.expander(
-                                f"Excerpt {idx + 1}: {el.element_id} (Page {el.page_number} — {channel_desc})",
-                                expanded=(idx == 0),
-                            ):
-                                st.text(el.content_text)
-                                if el.minio_asset_key:
-                                    asset_bytes, asset_err = load_visual_asset_bytes(
-                                        services["minio"], el.minio_asset_key
-                                    )
-                                    if asset_bytes is not None:
-                                        st.image(
-                                            asset_bytes,
-                                            caption=f"Associated Figure: {el.element_id} (Page {el.page_number})",
-                                            width="stretch",
-                                        )
-                                    else:
-                                        st.warning(
-                                            asset_err
-                                            or f"Visual asset unavailable: {el.minio_asset_key}"
-                                        )
-
-
-def _render_history_tab(services: dict[str, Any], principal: Principal, equipment_id: str) -> None:
-    st.markdown(
-        '<div class="section-title">Intervention History Inquiry</div>',
-        unsafe_allow_html=True,
-    )
-    st.write(
-        "Querying the technical maintenance registry via FastMCP protocol. "
-        f"Under review equipment: **{equipment_id}**."
-    )
-
-    col_h1, col_h2 = st.columns(2)
-    with col_h1:
-        if st.button(
-            "Load Incident History",
-            key="btn_load_history",
-            width="stretch",
-        ):
-            history = services["mcp_svc"].get_equipment_history(equipment_id)
-            st.session_state["mcp_history_data"] = history
-
-    with col_h2:
-        if st.button(
-            "View Open Tickets",
-            key="btn_load_open_tickets",
-            width="stretch",
-        ):
-            open_tickets = services["mcp_svc"].get_open_tickets(equipment_id)
-            st.session_state["mcp_open_tickets_data"] = open_tickets
-
-    if "mcp_history_data" in st.session_state:
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.95rem; margin-top: 1rem; color: #F1F5F9;">'
-            "Resolved Interventions Registry</div>",
-            unsafe_allow_html=True,
-        )
-        raw_history = st.session_state["mcp_history_data"]
-        if raw_history:
-            st.dataframe(format_table_data(raw_history), width="stretch")
-        else:
-            st.info("No prior incidents recorded for this equipment.")
-
-    if "mcp_open_tickets_data" in st.session_state:
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.95rem; margin-top: 1rem; color: #F1F5F9;">'
-            "Currently Open Maintenance Tickets</div>",
-            unsafe_allow_html=True,
-        )
-        raw_open = st.session_state["mcp_open_tickets_data"]
-        if raw_open:
-            st.dataframe(format_table_data(raw_open), width="stretch")
-        else:
-            st.info("No pending tickets for this equipment.")
-
-
-def _render_tickets_tab(services: dict[str, Any], principal: Principal, equipment_id: str) -> None:
-    st.markdown(
-        '<div class="section-title">Maintenance Ticket Creation with Human Approval</div>',
-        unsafe_allow_html=True,
-    )
-    st.write(
-        "In strict compliance with industrial safety protocols, no database write "
-        "operation executes without explicit human consent. Each submission requires generating "
-        "a single-use HMAC-SHA256 cryptographic approval token bound to the technician and equipment."
-    )
-
-    st.markdown(
-        '<div style="font-weight: 600; font-size: 0.95rem; margin-top: 1rem; color: #F1F5F9;">'
-        "Step 1: Formulate Intervention Request</div>",
-        unsafe_allow_html=True,
-    )
-    t_title = st.text_input(
-        "Intervention Purpose:",
-        value="Preventive replacement of optical fiber jumper",
-        help="Enter a concise summary title of the required operation.",
-    )
-    t_desc = st.text_area(
-        "Technical Description & Observations:",
-        value="Optical signal degradation observed on path FC-SW01. Preventive replacement according to PROC-SAN-01.",
-        help="Provide symptoms, target component, and technical justification.",
-    )
-
-    can_create = principal.can(equipment_id, "ticket_create")
-    if not can_create:
-        st.info(f"Your account has no ticket_create permission on {equipment_id}.")
-    if can_create and st.button("Generate Approval Request", key="btn_gen_approval"):
-        appr_id, token = services["approval_mgr"].create_approval_request(
-            user_id=principal.user_id,
-            equipment_id=equipment_id,
-            action="create_ticket",
-            title=t_title,
-            description=t_desc,
-            ttl_seconds=300,
-        )
-        st.session_state["pending_approval_id"] = str(appr_id)
-        st.session_state["pending_approval_token"] = token
-        st.session_state["pending_title"] = t_title
-        st.session_state["pending_desc"] = t_desc
-        st.success(
-            "Approval request registered. Cryptographic token generated (validity: 5 minutes)."
-        )
-
-    if "pending_approval_token" in st.session_state:
-        st.divider()
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.95rem; color: #F1F5F9;">'
-            "Step 2: Human Approval Confirmation</div>",
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f"""
-            <div class="citation-card" style="border-left: 4px solid #3B82F6;">
-                <div style="font-size: 0.85rem; color: #94A3B8; line-height: 1.5;">
-                    <strong style="color: #F1F5F9;">Request ID:</strong> <code>{esc(st.session_state["pending_approval_id"])}</code><br>
-                    <strong style="color: #F1F5F9;">Bound Equipment:</strong> {esc(equipment_id)}<br>
-                    <strong style="color: #F1F5F9;">Title:</strong> {esc(st.session_state["pending_title"])}<br>
-                    <strong style="color: #F1F5F9;">Description:</strong> {esc(st.session_state["pending_desc"])}
-                </div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        col_cf1, _col_cf2 = st.columns([1, 4])
-        with col_cf1:
-            confirm_btn = st.button(
-                "Confirm and Create Ticket", type="primary", key="btn_confirm_ticket"
-            )
-
-        if confirm_btn:
-            res = services["mcp_svc"].create_ticket(
-                equipment_id=equipment_id,
-                title=st.session_state["pending_title"],
-                description=st.session_state["pending_desc"],
-                approval_token=st.session_state["pending_approval_token"],
-                approval_id=st.session_state["pending_approval_id"],
-                user_id=principal.user_id,
-            )
-            if res.get("status_code") == "created":
-                st.success(
-                    f"Operation successful. Maintenance ticket recorded with reference: {res.get('id')}"
-                )
-                st.dataframe(format_table_data([res]), width="stretch")
-                del st.session_state["pending_approval_token"]
-            elif res.get("status_code") == "already_exists":
-                st.warning(
-                    "Operation ignored: an identical ticket has already been recorded (idempotency check)."
-                )
-                st.dataframe(format_table_data([res]), width="stretch")
+                    c.card("neutral", "Invalid username or password.")
             else:
-                st.error(f"Validation failure: {res.get('error')}")
+                st.session_state["principal"] = principal
+                st.rerun()
+        st.caption(
+            "5 failed attempts in 15 min lock this device for a while. Accounts are provisioned "
+            "by an administrator: `uv run maintidoc set-password <user>`."
+        )
 
 
-def _render_platform_tab(services: dict[str, Any], principal: Principal, equipment_id: str) -> None:
+def _health_status() -> None:
+    """Service status that expands in place in the sidebar (native <details>, no rerun)."""
+    health = c.services_health()
+    required = [k for k, _, optional in c.SERVICE_LABELS if not optional]
+    down = [k for k in required if not health.get(k)]
+    label = (
+        "All systems operational"
+        if not down
+        else f"{len(down)} service{'s' if len(down) > 1 else ''} unavailable"
+    )
+    rows = []
+    for key, name, optional in c.SERVICE_LABELS:
+        ok = health.get(key, False)
+        state = "operational" if ok else "optional · stopped" if optional else "unavailable"
+        rows.append(
+            f'<div class="md-row">{c.dot("g" if ok else "" if optional else "w")}'
+            f"{name}<span>{state}</span></div>"
+        )
     st.markdown(
-        '<div class="section-title">Infrastructure Supervision & Data Authority</div>',
+        f'<details class="md-sys{" md-sys-down" if down else ""}">'
+        f'<summary><span class="md-sys-ic"></span>{label}<span class="md-sys-chev"></span></summary>'
+        '<div class="md-sys-body"><div class="md-ph">refreshed every 30 s'
+        f"</div>{''.join(rows)}</div></details>",
         unsafe_allow_html=True,
     )
-    st.write("Verifying storage triad integrity and status of the authoritative document revision.")
 
-    col_d1, col_d2 = st.columns(2)
-    active_rev: dict[str, Any] | None = None
-    with col_d1:
+
+# Equipment permissions as people read them (unknown ones are shown as stored).
+PERMISSION_LABELS = {
+    "read": "Read",
+    "ticket_create": "Create tickets",
+    "ticket_approve": "Approve tickets",
+}
+
+
+def _account_popover() -> None:
+    user = c.principal()
+    if user is None:
+        return
+    # Claude-style account row: escaped markup (avatar, name, role, chevron) with the popover
+    # button laid invisibly over it (CSS), so the whole row opens the account menu.
+    # Letters only ("y.khattach" -> "YK", "tech-01" -> "T"): a digit initial reads as a letter.
+    words = re.findall(r"[^\W\d_]+", user.username)
+    initials = "".join(w[0] for w in words[:2]).upper() or user.username[:1].upper()
+    st.markdown(
+        f'<div class="md-acct"><span class="md-av">{c.esc(initials)}</span>'
+        f'<span class="md-acct-t"><b>{c.esc(user.username)}</b><small>{c.esc(user.role)}</small>'
+        '</span><span class="md-acct-chev"></span></div>',
+        unsafe_allow_html=True,
+    )
+    with st.popover("Account", width="stretch"):
+        groups = "".join(f'<span class="md-am-chip">{c.esc(g)}</span>' for g in user.access_groups)
+        equipment = "".join(
+            f'<div class="md-am-eq"><b>{c.esc(eq)}</b><span>'
+            + "".join(
+                f'<span class="md-am-chip">{c.esc(PERMISSION_LABELS.get(p, p))}</span>'
+                for p in perms
+            )
+            + "</span></div>"
+            for eq, perms in sorted(user.equipment_permissions.items())
+        )
         st.markdown(
-            '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 0.5rem; color: #F1F5F9;">'
-            "PostgreSQL Relational Repository</div>",
+            '<div class="md-am-head">'
+            f'<span class="md-av">{c.esc(initials)}</span><span class="md-am-who">'
+            f"<b>{c.esc(user.username)}</b><small>{c.esc(user.role)}</small></span></div>"
+            + (
+                f'<div class="md-am-sec"><div class="md-am-label">Access groups</div>'
+                f'<div class="md-am-chips">{groups}</div></div>'
+                if groups
+                else ""
+            )
+            + (
+                f'<div class="md-am-sec"><div class="md-am-label">Equipment</div>{equipment}</div>'
+                if equipment
+                else ""
+            ),
             unsafe_allow_html=True,
         )
-        try:
-            docs = services["postgres"].list_documents()
-            st.dataframe(
-                [
-                    {
-                        "Document": d["document_id"],
-                        "Title": d["title"],
-                        "Active Revision": d["revision"],
-                        "UUID Identifier": str(d["revision_id"]),
-                    }
-                    for d in docs
-                ],
+        if st.button("Log out", key="btn_logout", icon=":material/logout:", type="tertiary"):
+            with contextlib.suppress(ApiError):  # the session is dropped locally either way
+                c.api().logout()
+            c.end_session()
+            st.rerun()
+
+
+def render_sidebar(assistant: st.Page, on_assistant: bool = True) -> None:
+    with st.sidebar:
+        # "+ New chat" row at the top of the sidebar, above the pages (Claude-style; CSS order)
+        with st.container(key="new_chat_row"):
+            if st.button(
+                "New chat",
+                key="btn_new_chat_top",
+                type="tertiary",
+                icon=":material/add:",
                 width="stretch",
-            )
-            active = [d for d in docs if d["revision_id"]]
-            if active:
-                active_rev = {"id": active[0]["revision_id"]}
-            else:
-                st.warning("No active document revision found.")
-        except Exception as e:
-            st.error(f"Error reading relational repository: {e}")
+            ):
+                c.new_conversation()
+                st.switch_page(assistant)
+        # "Recent" header; its + (new conversation) only shows while the header is hovered
+        with st.container(key="recent_head", horizontal=True, vertical_alignment="center"):
+            st.markdown('<div class="md-sh">Recent</div>', unsafe_allow_html=True)
+            if st.button(
+                "",
+                key="btn_new_chat",
+                type="tertiary",
+                icon=":material/add:",
+                help="New conversation",
+            ):
+                c.new_conversation()
+                st.switch_page(assistant)
 
-    with col_d2:
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.95rem; margin-bottom: 0.5rem; color: #F1F5F9;">'
-            "Qdrant Vector Engine & MinIO Storage</div>",
-            unsafe_allow_html=True,
-        )
-        try:
-            if active_rev and active_rev.get("id"):
-                rev_id = active_rev["id"]
-                text_count = services["qdrant"].count_revision_points(
-                    services["qdrant"].TEXT_COLLECTION, rev_id
-                )
-                vis_count = services["qdrant"].count_revision_points(
-                    services["qdrant"].VISUAL_COLLECTION, rev_id
-                )
-                col_m1, col_m2 = st.columns(2)
-                with col_m1:
-                    st.metric("Text Vectors (1024d)", text_count)
-                with col_m2:
-                    st.metric("Visual Vectors (diagrams)", vis_count)
-            else:
-                st.info("Active revision required to count indexed vectors.")
+        recent = c.conversations()
+        if recent:
+            current = st.session_state.get("conversation_id")
+            with st.container(key="recent"):
+                for conv in recent:
+                    busy = jobs.running(conv["id"]) is not None
+                    # A conversation whose answer is being written shows a spinner at its end;
+                    # hovering turns it into a stop square, and a click stops the answer.
+                    with st.container(key=f"convrow_{conv['id']}{'_busy' if busy else ''}"):
+                        if st.button(
+                            conv["title"],
+                            key=f"conv_{conv['id']}",
+                            type="tertiary",
+                            width="stretch",
+                            # the open conversation is only inert on the Assistant page itself:
+                            # from History, Tickets or Platform it is the way back to the chat
+                            disabled=on_assistant and conv["id"] == current,
+                        ):
+                            c.open_conversation(conv["id"])
+                            st.switch_page(assistant)
+                        if busy:
+                            st.button(
+                                "Stop",
+                                key=f"convstop_{conv['id']}",
+                                type="tertiary",
+                                help="Answer in progress · click to stop",
+                                on_click=jobs.stop,
+                                args=(conv["id"],),
+                            )
 
-            bucket_doc = services["minio"].BUCKET_DOCUMENTS
-            bucket_exists = services["minio"].client.bucket_exists(bucket_doc)
-            if bucket_exists:
-                st.caption(f"MinIO Object Storage: bucket '{bucket_doc}' operational.")
-            else:
-                st.warning(f"MinIO Object Storage reachable, but bucket '{bucket_doc}' is missing.")
-        except Exception as e:
-            st.error(f"Communication error with Qdrant or MinIO: {e}")
+        with st.container(key="side_foot"):
+            _health_status()
+        with st.container(key="account"):  # pinned to the bottom of the sidebar (CSS)
+            _account_popover()
 
 
 def main() -> None:
+    st.set_page_config(
+        page_title="MaintiDoc assistant",
+        page_icon=str(c.UI_DIR / "static" / "mark.svg"),
+        layout="wide",
+        initial_sidebar_state="expanded",
+    )
     st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
-    services = get_maintidoc_services()
-    principal: Principal | None = st.session_state.get("principal")
-    if principal is None:
-        render_login(services)
+    if c.principal() is None:
+        render_login()
         return
-    equipment_choices = sorted(principal.equipment_permissions) or ["-"]
-    health = cached_services_health(services)
 
-    # -----------------------------------------------------------------------
-    # Sidebar: Metadata and operational status
-    # -----------------------------------------------------------------------
-    with st.sidebar:
-        st.markdown(
-            """
-            <div style="padding-bottom: 0.5rem; border-bottom: 1px solid #273449;">
-                <div style="font-size: 1.2rem; font-weight: 700; color: #F1F5F9;">MaintiDoc</div>
-                <div style="font-size: 0.8rem; color: #94A3B8;">SAN Storage Maintenance System</div>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.9rem; margin-top: 1rem; color: #F1F5F9;">'
-            "Service Availability</div>",
-            unsafe_allow_html=True,
-        )
-        for (label, ok), col in zip(
-            (
-                ("PostgreSQL", health["postgres"]),
-                ("Qdrant (Vectors)", health["qdrant"]),
-                ("MinIO (Objects)", health["minio"]),
-                ("MLflow (Tracking)", health["mlflow"]),
-            ),
-            st.columns(2) * 2,
-            strict=True,
-        ):
-            with col:
-                st.caption(label)
-                st.markdown(_badge(ok, optional=label.startswith("MLflow")), unsafe_allow_html=True)
-
-        st.divider()
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.9rem; color: #F1F5F9;">Session</div>',
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            f"""
-            <div style="font-size: 0.85rem; color: #94A3B8; line-height: 1.5; margin-top: 0.25rem;">
-                <strong style="color: #F1F5F9;">User:</strong> {esc(principal.username)}<br>
-                <strong style="color: #F1F5F9;">Role:</strong> {esc(principal.role)}<br>
-                <strong style="color: #F1F5F9;">Access groups:</strong> {esc(", ".join(principal.access_groups))}
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-        equipment_id = st.selectbox("Equipment", equipment_choices, key="equipment_id")
-        if st.button("Log out", key="btn_logout"):
-            services["auth"].logout(st.session_state.pop("session_token", ""))
-            st.session_state.pop("principal", None)
-            st.rerun()
-
-        st.divider()
-        st.markdown(
-            '<div style="font-weight: 600; font-size: 0.9rem; color: #F1F5F9;">'
-            "Admin Consoles</div>",
-            unsafe_allow_html=True,
-        )
-        st.markdown(
-            """
-            <div style="font-size: 0.85rem; line-height: 1.6;">
-                <a href="http://localhost:5000" target="_blank" style="color: #3B82F6; text-decoration: none;">MLflow Server (5000)</a><br>
-                <a href="http://localhost:9001" target="_blank" style="color: #3B82F6; text-decoration: none;">MinIO Console (9001)</a><br>
-                <a href="http://localhost:6333/dashboard" target="_blank" style="color: #3B82F6; text-decoration: none;">Qdrant Dashboard (6333)</a>
-            </div>
-            """,
-            unsafe_allow_html=True,
-        )
-
-    # -----------------------------------------------------------------------
-    # Main Header
-    # -----------------------------------------------------------------------
-    st.markdown(
-        f"""
-        <div class="main-header">
-            <h1 class="main-title">Decision Support System for SAN Maintenance</h1>
-            <div class="main-subtitle">
-                Documentation intelligence, multimodal diagnostics, and traceability for array {esc(equipment_id)}
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
+    st.logo(str(c.UI_DIR / "static" / "logo.svg"), icon_image=str(c.UI_DIR / "static" / "mark.svg"))
+    assistant = st.Page(
+        c.UI_DIR / "views" / "assistant.py",
+        title="Assistant",
+        icon=":material/chat_bubble:",
+        default=True,
     )
+    pages = [
+        assistant,  # keep first: style.css hides the first sidebar row ("+ New chat" replaces it)
+        st.Page(c.UI_DIR / "views" / "history.py", title="History", icon=":material/history:"),
+        st.Page(
+            c.UI_DIR / "views" / "tickets.py",
+            title="Tickets",
+            icon=":material/confirmation_number:",
+        ),
+        st.Page(
+            c.UI_DIR / "views" / "platform.py", title="Platform", icon=":material/monitor_heart:"
+        ),
+    ]
+    page = st.navigation(pages, position="sidebar")
+    jobs.collect()  # answers finished in the background go to their conversations first
+    render_sidebar(assistant, on_assistant=page.url_path == assistant.url_path)
+    page.run()
+    if jobs.jobs():
+        _job_watcher()
 
-    # -----------------------------------------------------------------------
-    # Application Tabs
-    # -----------------------------------------------------------------------
-    tab_chat, tab_history, tab_tickets, tab_platform = st.tabs(
-        [
-            "Document Search & Diagnostics",
-            "Intervention History",
-            "Maintenance Ticket Creation",
-            "Infrastructure Supervision",
-        ]
-    )
 
-    # -----------------------------------------------------------------------
-    # TAB 1: Diagnostics & Document Search
-    # -----------------------------------------------------------------------
-    with tab_chat:
-        _render_chat_tab(services, principal, equipment_id)
-
-    with tab_history:
-        _render_history_tab(services, principal, equipment_id)
-
-    with tab_tickets:
-        _render_tickets_tab(services, principal, equipment_id)
-
-    with tab_platform:
-        _render_platform_tab(services, principal, equipment_id)
+@st.fragment(run_every=1)
+def _job_watcher() -> None:
+    """While a question runs in the background (on any page), rerun the app once it ends, so
+    that its answer is stored and the sidebar spinner goes away. Watching every job, running or
+    just finished, also covers one that ended during this very run (after `collect`)."""
+    if any(not job.running for job in jobs.jobs().values()):
+        st.rerun(scope="app")
 
 
 if __name__ == "__main__":

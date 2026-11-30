@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any, Protocol
 
 from maintidoc.config import Settings, get_settings
+from maintidoc.inference import QueryCancelledError, raise_if_cancelled
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -27,6 +28,7 @@ _MAX_NUM_CTX = 16384
 
 # Receives the text of each generation as the model writes it: ("draft", "") when a new
 # attempt starts (a citation repair restarts the draft), then ("token", text) per piece.
+# The workflow also reports each step it starts as ("stage", label), for progress displays.
 # Streamed text is an UNVERIFIED draft: the verified answer is the workflow's final response.
 TOKEN_SINK: ContextVar[Callable[[str, str], None] | None] = ContextVar(
     "maintidoc_token_sink", default=None
@@ -218,6 +220,8 @@ class OllamaModelClient:
                     content = str(result.get("message", {}).get("content", ""))
                 else:
                     content, result = self._read_stream(resp, sink, time.monotonic() + effective)
+        except QueryCancelledError:
+            raise  # the user stopped the request: not a model failure
         except Exception as e:
             raise RuntimeError(f"Ollama generation failed at {url}: {e}") from e
         self._log_usage(result, num_ctx)
@@ -252,6 +256,7 @@ class OllamaModelClient:
         shown = ""
         last: dict[str, Any] = {}
         for line in resp:
+            raise_if_cancelled()  # leaving the loop closes the connection: Ollama stops writing
             if time.monotonic() > deadline:
                 raise TimeoutError("generation exceeded the query deadline")
             if not line.strip():

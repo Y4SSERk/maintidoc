@@ -71,7 +71,10 @@ class Settings(BaseSettings):
     # model repository would silently change the query vectors against an existing index. The
     # embedding revisions are part of the index identity (`embedding_model_id`): changing one
     # requires re-ingesting. An empty value loads the repository's latest version (unpinned).
-    text_embedding_revision: str = "5617a9f61b028005a4858fdac845db406aefb181"
+    # BGE-M3: the commit of its safetensors conversion (refs/pr/130), same weights as main
+    # (verified: identical vectors). Main ships only pytorch_model.bin, a pickle that can run
+    # code when loaded; safetensors cannot.
+    text_embedding_revision: str = "9a0624b896d81da7492a910ffa53731274b6cf3d"
     visual_embedding_revision: str = "e10d47f5691d0454a0fb5d13f46f2199b74cb436"
     reranker_revision: str = "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e"
     # Fine-tuned reranker checkpoint (`maintidoc finetune-reranker`); used when the directory

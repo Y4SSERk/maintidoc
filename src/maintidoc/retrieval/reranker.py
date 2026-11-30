@@ -9,12 +9,15 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import MatchType, RetrievedElement
-from maintidoc.inference import model_slot
+from maintidoc.inference import model_slot, raise_if_cancelled
 
 if TYPE_CHECKING:
     from sentence_transformers import CrossEncoder
 
 logger = logging.getLogger(__name__)
+
+# Pairs scored per model call: small enough that a stop is noticed within about a second.
+_RERANK_CHUNK = 4
 
 
 class RerankerService(Protocol):
@@ -116,13 +119,18 @@ class SentenceTransformerRerankerService:
         # predict() with a broad invariant union that a list of str tuples cannot match.
         pairs: list[Any] = [(query, cand.content_text) for cand in candidates]
         model = self.model
-        with model_slot():
-            raw_scores: Any = model.predict(pairs)
+        # Scored a few pairs at a time (same scores): on CPU the whole list can take tens of
+        # seconds, and a stopped request must not wait for all of it.
+        raw_scores: list[float] = []
+        for start in range(0, len(pairs), _RERANK_CHUNK):
+            raise_if_cancelled()
+            with model_slot():
+                chunk: Any = model.predict(pairs[start : start + _RERANK_CHUNK])
+            raw_scores.extend(float(s) for s in chunk)
 
         scored: list[tuple[float, RetrievedElement]] = []
         for idx, cand in enumerate(candidates):
-            score = float(raw_scores[idx])
-            scored.append((score, cand))
+            scored.append((raw_scores[idx], cand))
 
         scored.sort(key=lambda pair: (-pair[0], pair[1].page_number, pair[1].element_id))
         top_candidates = scored[:top_k]

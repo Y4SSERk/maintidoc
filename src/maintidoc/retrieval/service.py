@@ -14,6 +14,7 @@ from uuid import UUID
 
 from maintidoc.config import Settings, get_settings
 from maintidoc.domain.models import EmbeddingModelMismatchError, RetrievedElement
+from maintidoc.inference import raise_if_cancelled
 from maintidoc.ingestion.embedder import EmbeddingService, get_embedding_service
 from maintidoc.retrieval.citation import (
     CitationReport,
@@ -287,6 +288,7 @@ class RetrievalService:
         if not has_text:
             return fused[:top_k_rerank]
 
+        raise_if_cancelled()  # the rerank is the slow step: skip it for a stopped request
         reranked = self.reranker.rerank(query=query, candidates=fused, top_k=top_k_rerank)
         # With uploaded photos, keep the best visual match visible even if text rerank drops it.
         if images and not any(el.minio_asset_key for el in reranked):

@@ -27,6 +27,23 @@ MODEL_LOCK = threading.RLock()
 # Monotonic deadline (time.monotonic()) of the request running in this context, if any.
 QUERY_DEADLINE: ContextVar[float | None] = ContextVar("maintidoc_query_deadline", default=None)
 
+# Set when the caller of the request running in this context asked to stop it (Stop button, or
+# the client went away). The workflow checks it between steps and while the model writes.
+QUERY_CANCEL: ContextVar[threading.Event | None] = ContextVar(
+    "maintidoc_query_cancel", default=None
+)
+
+
+class QueryCancelledError(Exception):
+    """The caller stopped this request; the workflow ends early and records it as cancelled."""
+
+
+def raise_if_cancelled() -> None:
+    """Raise `QueryCancelledError` if the request running in this context was stopped."""
+    cancel = QUERY_CANCEL.get()
+    if cancel is not None and cancel.is_set():
+        raise QueryCancelledError("Query stopped by the user")
+
 
 class ModelBusyError(TimeoutError):
     """The models stayed busy until the request's deadline; the caller should answer 503."""
@@ -36,10 +53,17 @@ class ModelBusyError(TimeoutError):
 def model_slot() -> Iterator[None]:
     """Hold the model lock, waiting no longer than the current request's deadline."""
     deadline = QUERY_DEADLINE.get()
-    if deadline is None:
+    if deadline is None and QUERY_CANCEL.get() is None:
         acquired = MODEL_LOCK.acquire()
     else:
-        acquired = MODEL_LOCK.acquire(timeout=max(0.0, deadline - time.monotonic()))
+        # Wait in short slices: a stopped request gives up its place instead of waiting on.
+        acquired = False
+        while not acquired:
+            raise_if_cancelled()
+            left = None if deadline is None else deadline - time.monotonic()
+            if left is not None and left <= 0:
+                break
+            acquired = MODEL_LOCK.acquire(timeout=0.25 if left is None else min(0.25, left))
     if not acquired:
         raise ModelBusyError("Models busy until the request deadline")
     try:

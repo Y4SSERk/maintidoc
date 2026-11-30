@@ -33,7 +33,8 @@ def test_cli_set_password_confirms_and_rejects_mismatch() -> None:
     auth.reset_mock()
     with (
         patch("maintidoc.security.auth.AuthService", return_value=auth),
-        patch("getpass.getpass", side_effect=["one-password!", "other-password"]),
+        # Three mismatched attempts, then it gives up without changing anything.
+        patch("getpass.getpass", side_effect=["one-password!", "other-password"] * 3),
     ):
         assert cli_main(["set-password", "tech-01"]) == 1
     auth.set_password.assert_not_called()
@@ -356,3 +357,65 @@ def test_evaluate_quality_gate_fails_below_targets(capsys: pytest.CaptureFixture
         ):
             assert cli_main(["evaluate", "--check-targets"]) == expected
     assert "QUALITY GATE FAILED: citation_validity 0.75" in capsys.readouterr().err
+
+
+def test_set_password_reprompts_short_passwords(capsys: pytest.CaptureFixture[str]) -> None:
+    answers = iter(["short", "long-enough-pw", "long-enough-pw"])
+    with (
+        patch("getpass.getpass", side_effect=lambda _prompt="": next(answers)),
+        patch("maintidoc.security.auth.AuthService") as auth,
+    ):
+        assert cli_main(["set-password", "tech-01"]) == 0
+    auth.return_value.set_password.assert_called_once_with("tech-01", "long-enough-pw")
+    assert "Too short: use at least 10 characters (5 entered)." in capsys.readouterr().err
+
+
+def test_cli_errors_are_one_clean_line(capsys: pytest.CaptureFixture[str]) -> None:
+    from maintidoc.security.auth import AuthError
+
+    with (
+        patch("getpass.getpass", return_value="long-enough-pw"),
+        patch("maintidoc.security.auth.AuthService") as auth,
+    ):
+        auth.return_value.set_password.side_effect = AuthError("Unknown user 'nobody'")
+        assert cli_main(["set-password", "nobody"]) == 1
+    err = capsys.readouterr().err
+    assert err == "error: Unknown user 'nobody'\n"  # no traceback
+
+
+def test_ui_api_client_maps_http_failures_to_api_errors() -> None:
+    import httpx
+
+    from maintidoc.ui.api_client import ApiClient, ApiError
+
+    client = ApiClient("http://api.test", token="tok")
+    http = MagicMock()  # the process-wide HTTP client every call goes through
+    http.request.return_value = httpx.Response(403, json={"detail": "No access"})
+    with (
+        patch("maintidoc.ui.api_client._http", return_value=http),
+        pytest.raises(ApiError) as err,
+    ):
+        client.history("SAN-LAB-2000")
+    assert (err.value.status, err.value.detail) == (403, "No access")
+    assert http.request.call_args.kwargs["headers"] == {"Authorization": "Bearer tok"}
+
+    http.request.side_effect = httpx.ConnectError("refused")
+    with patch("maintidoc.ui.api_client._http", return_value=http), pytest.raises(ApiError) as err:
+        client.history("SAN-LAB-2000")
+    assert err.value.status == 0 and "unreachable" in err.value.detail
+
+
+def test_ui_api_client_reuses_one_http_client() -> None:
+    """Building an httpx client costs ~0.7 s on Windows: every API call must share one."""
+    import httpx
+
+    from maintidoc.ui import api_client
+
+    assert api_client._http() is api_client._http()
+    http = MagicMock()
+    http.request.return_value = httpx.Response(200, json=[])
+    with patch("maintidoc.ui.api_client._http", return_value=http) as shared:
+        client = api_client.ApiClient("http://api.test", token="tok")
+        client.history("SAN-LAB-2000")
+        client.open_tickets("SAN-LAB-2000")
+    assert shared.call_count == 2 and http.request.call_count == 2

@@ -1,155 +1,55 @@
-"""Unit tests for MaintiDoc UI supervision health checks.
+"""UI supervision health: the API's dependency checks plus the optional MLflow probe.
 
-Validates that check_services_health() handles:
-- All services healthy (PostgreSQL, Qdrant, MinIO, MLflow)
-- PostgreSQL failure isolation
-- Qdrant failure isolation (using get_collections API)
-- MinIO failure isolation (using list_buckets API)
-- MLflow failure isolation
-- Independent failure handling (one service failure does not block others)
+Each component is reported independently: one failure never hides the state of the others.
 """
 
 from __future__ import annotations
 
-from typing import Any
 from unittest.mock import MagicMock, patch
 
-from maintidoc.ui.app import check_services_health
+from maintidoc.ui.api_client import ApiError
+from maintidoc.ui.common import check_services_health
 
 
-def _build_mock_services(
-    *,
-    postgres_ok: bool = True,
-    qdrant_ok: bool = True,
-    minio_ok: bool = True,
-    mlflow_ok: bool = True,
-) -> dict[str, Any]:
-    """Helper to build mock services dictionary for UI health check tests."""
-    mock_postgres = MagicMock()
-    if postgres_ok:
-        mock_postgres.engine.connect.return_value = MagicMock()
+def _api(checks: dict[str, bool] | None = None, reachable: bool = True) -> MagicMock:
+    api = MagicMock()
+    if reachable:
+        api.health.return_value = {"status": "ok", "checks": checks or {}}
     else:
-        mock_postgres.engine.connect.side_effect = RuntimeError("PostgreSQL connection refused")
-
-    mock_qdrant = MagicMock()
-    if qdrant_ok:
-        mock_qdrant.client.get_collections.return_value = ["text_chunks", "visual_elements"]
-    else:
-        mock_qdrant.client.get_collections.side_effect = ConnectionError("Qdrant unavailable")
-
-    mock_minio = MagicMock()
-    mock_minio.BUCKET_DOCUMENTS = "maintidoc-documents"
-    if minio_ok:
-        mock_minio.client.list_buckets.return_value = [MagicMock(name="maintidoc-documents")]
-        mock_minio.client.bucket_exists.return_value = True
-    else:
-        mock_minio.client.list_buckets.side_effect = ConnectionError("MinIO connection failed")
-
-    mock_settings = MagicMock()
-    mock_settings.mlflow_tracking_uri = "http://localhost:5000"
-
-    return {
-        "postgres": mock_postgres,
-        "qdrant": mock_qdrant,
-        "minio": mock_minio,
-        "settings": mock_settings,
-    }
+        api.health.side_effect = ApiError(0, "connection refused")
+    return api
 
 
-def test_check_services_health_all_healthy() -> None:
-    """All 4 services should report True when operational."""
-    services = _build_mock_services()
-
-    with patch("urllib.request.urlopen") as mock_urlopen:
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_urlopen.return_value = mock_resp
-        health = check_services_health(services)
-
-    assert health == {
-        "postgres": True,
-        "qdrant": True,
-        "minio": True,
-        "mlflow": True,
-    }
+def _health(api: MagicMock, mlflow_up: bool = True) -> dict[str, bool]:
+    with patch("maintidoc.experiment.tracking.mlflow_is_running", return_value=mlflow_up):
+        return check_services_health(api, "http://localhost:5000")
 
 
-def test_check_services_health_postgres_failure_isolated() -> None:
-    """PostgreSQL failure should only mark postgres as False and not affect others."""
-    services = _build_mock_services(postgres_ok=False)
-
-    with patch("urllib.request.urlopen") as mock_urlopen:
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_urlopen.return_value = mock_resp
-        health = check_services_health(services)
-
-    assert health["postgres"] is False
-    assert health["qdrant"] is True
-    assert health["minio"] is True
-    assert health["mlflow"] is True
+def test_all_components_healthy() -> None:
+    health = _health(_api({"postgres": True, "qdrant": True, "minio": True}))
+    assert health == {"api": True, "postgres": True, "qdrant": True, "minio": True, "mlflow": True}
 
 
-def test_check_services_health_qdrant_failure_isolated() -> None:
-    """Qdrant failure should only mark qdrant as False and not affect others."""
-    services = _build_mock_services(qdrant_ok=False)
-
-    with patch("urllib.request.urlopen") as mock_urlopen:
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_urlopen.return_value = mock_resp
-        health = check_services_health(services)
-
-    assert health["postgres"] is True
-    assert health["qdrant"] is False
-    assert health["minio"] is True
-    assert health["mlflow"] is True
+def test_each_store_failure_is_isolated() -> None:
+    for down in ("postgres", "qdrant", "minio"):
+        checks = {name: name != down for name in ("postgres", "qdrant", "minio")}
+        health = _health(_api(checks))
+        assert health[down] is False
+        assert all(health[n] for n in ("api", "postgres", "qdrant", "minio") if n != down)
 
 
-def test_check_services_health_minio_failure_isolated() -> None:
-    """MinIO failure should only mark minio as False and not affect others."""
-    services = _build_mock_services(minio_ok=False)
-
-    with patch("urllib.request.urlopen") as mock_urlopen:
-        mock_resp = MagicMock()
-        mock_resp.status = 200
-        mock_urlopen.return_value = mock_resp
-        health = check_services_health(services)
-
-    assert health["postgres"] is True
-    assert health["qdrant"] is True
-    assert health["minio"] is False
-    assert health["mlflow"] is True
-
-
-def test_check_services_health_mlflow_failure_isolated() -> None:
-    """MLflow failure should only mark mlflow as False and not affect others."""
-    services = _build_mock_services()
-
-    with patch("urllib.request.urlopen", side_effect=OSError("MLflow connection timed out")):
-        health = check_services_health(services)
-
-    assert health["postgres"] is True
-    assert health["qdrant"] is True
-    assert health["minio"] is True
+def test_mlflow_is_optional_and_independent() -> None:
+    health = _health(_api({"postgres": True, "qdrant": True, "minio": True}), mlflow_up=False)
     assert health["mlflow"] is False
+    assert health["api"] and health["postgres"] and health["qdrant"] and health["minio"]
 
 
-def test_check_services_health_all_down_independent() -> None:
-    """When all services fail, each failure is recorded without raising uncaught exceptions."""
-    services = _build_mock_services(
-        postgres_ok=False,
-        qdrant_ok=False,
-        minio_ok=False,
-        mlflow_ok=False,
-    )
-
-    with patch("urllib.request.urlopen", side_effect=OSError("Down")):
-        health = check_services_health(services)
-
+def test_unreachable_api_marks_the_stores_unknown_but_still_probes_mlflow() -> None:
+    health = _health(_api(reachable=False), mlflow_up=True)
     assert health == {
+        "api": False,
         "postgres": False,
         "qdrant": False,
         "minio": False,
-        "mlflow": False,
+        "mlflow": True,
     }

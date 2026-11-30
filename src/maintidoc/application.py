@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from maintidoc.config import Settings, get_settings
+from maintidoc.inference import QUERY_CANCEL
 from maintidoc.mcp.server import MaintenanceMCPService
 from maintidoc.observability import METRICS
 from maintidoc.orchestration.graph import WorkflowOrchestrator
@@ -120,7 +121,12 @@ def ask(
     elapsed = time.perf_counter() - start
     report = state.get("citation_report")
     intent = state.get("intent")
-    METRICS.observe_query(str(intent or "blocked"), elapsed, report.is_valid if report else None)
+    cancelled = bool(state.get("cancelled"))
+    METRICS.observe_query(
+        "cancelled" if cancelled else str(intent or "blocked"),
+        elapsed,
+        report.is_valid if report else None,
+    )
 
     with svc.postgres.engine.begin() as conn:
         # Minimal journaling: no free text, only a hash of the question for correlation.
@@ -137,6 +143,7 @@ def ask(
                 "images": len(imgs),
                 "evidence": len(state.get("retrieved_evidence", [])),
                 "generation_failed": bool(state.get("generation_failed")),
+                "cancelled": cancelled,
                 "duration_ms": round(elapsed * 1000),
             },
         )
@@ -150,37 +157,47 @@ def ask_streaming(
     equipment_id: str = "",
     images: list[bytes] | None = None,
     document_ids: list[str] | None = None,
+    cancel: threading.Event | None = None,
 ) -> Iterator[tuple[str, Any]]:
     """Run `ask` and yield its answer as the model writes it.
 
-    Yields ("draft", "") when a generation starts (a citation repair starts a new draft),
+    Yields ("stage", label) as each workflow step starts (safety check, search, writing,
+    citation check), ("draft", "") when a generation starts (a citation repair starts a new draft),
     ("token", text) for each piece of text, then ("final", state) once the workflow is done.
     Drafts are UNVERIFIED: front-ends must label them so and replace them with the final
     state's response, the only answer whose citations were checked. Exceptions raised by
     `ask` (e.g. AuthError) are re-raised here.
 
-    The workflow runs in its own thread; if the consumer stops early, it still completes
-    (bounded by the query deadline) so that metrics and the audit journal stay complete.
+    Setting `cancel` stops the workflow at its next step or model token; the final state then
+    has ``cancelled`` set, and the query is still journaled and counted. The workflow runs in
+    its own thread: a consumer that stops early sets `cancel` (on close) so that the model is
+    not kept busy for nobody.
     """
     events: queue.Queue[tuple[str, Any]] = queue.Queue()
+    stop = cancel or threading.Event()
 
     def sink(kind: str, text: str) -> None:
         events.put((kind, text))
 
     def worker() -> None:
         token = TOKEN_SINK.set(sink)
+        cancel_token = QUERY_CANCEL.set(stop)
         try:
             events.put(("final", ask(svc, user, question, equipment_id, images, document_ids)))
         except BaseException as exc:
             events.put(("error", exc))
         finally:
+            QUERY_CANCEL.reset(cancel_token)
             TOKEN_SINK.reset(token)
 
     threading.Thread(target=worker, name="ask-stream", daemon=True).start()
-    while True:
-        kind, payload = events.get()
-        if kind == "error":
-            raise payload
-        yield kind, payload
-        if kind == "final":
-            return
+    try:
+        while True:
+            kind, payload = events.get()
+            if kind == "error":
+                raise payload
+            yield kind, payload
+            if kind == "final":
+                return
+    finally:
+        stop.set()  # no-op once the workflow is done; stops it if the consumer left early

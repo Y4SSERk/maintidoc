@@ -27,10 +27,20 @@ from maintidoc.domain.models import (
     EmbeddingModelMismatchError,
     RetrievedElement,
 )
-from maintidoc.inference import QUERY_DEADLINE, ModelBusyError
+from maintidoc.inference import (
+    QUERY_DEADLINE,
+    ModelBusyError,
+    QueryCancelledError,
+    raise_if_cancelled,
+)
 from maintidoc.mcp.server import MaintenanceMCPService
 from maintidoc.orchestration.guards import check_deterministic_safety_guards
-from maintidoc.orchestration.model_client import BudgetTracker, ModelClient, get_model_client
+from maintidoc.orchestration.model_client import (
+    TOKEN_SINK,
+    BudgetTracker,
+    ModelClient,
+    get_model_client,
+)
 from maintidoc.retrieval.citation import (
     EVIDENCE_ECHO_STOPS,
     CitationReport,
@@ -138,6 +148,7 @@ class AssistantState(TypedDict, total=False):
     generation_failed: bool
     overloaded: bool
     misconfigured: bool
+    cancelled: bool
     error_detail: str
     budget_tracker: BudgetTracker
 
@@ -230,6 +241,16 @@ class WorkflowOrchestrator:
     # ---- helpers
 
     @staticmethod
+    def _stage(label: str) -> None:
+        """Tell a streaming caller what the workflow is doing now (no-op when not streaming).
+
+        Every step starts here, so it is also where a stopped request ends (between steps)."""
+        raise_if_cancelled()
+        sink = TOKEN_SINK.get()
+        if sink is not None:
+            sink("stage", label)
+
+    @staticmethod
     def _remaining(state: AssistantState) -> float:
         return state.get("deadline", time.monotonic() + 60) - time.monotonic()
 
@@ -245,6 +266,7 @@ class WorkflowOrchestrator:
 
     def _guard_node(self, state: AssistantState) -> dict[str, Any]:
         """Deterministic safety rules, evaluated before any model or retrieval call."""
+        self._stage("Checking the request against the safety rules")
         guard = check_deterministic_safety_guards(state.get("query", ""))
         if guard.is_blocked:
             return {
@@ -256,6 +278,7 @@ class WorkflowOrchestrator:
 
     def _router_node(self, state: AssistantState) -> dict[str, Any]:
         """Classify intent once and record it in state (auditable routing decision)."""
+        self._stage("Working out what you are asking")
         return {"intent": classify_intent(state.get("query", ""), bool(state.get("images")))}
 
     def _clarify_node(self, state: AssistantState) -> dict[str, Any]:
@@ -266,6 +289,12 @@ class WorkflowOrchestrator:
         if self._remaining(state) <= 0:
             return {"retrieved_evidence": [], "retrieval_attempts": MAX_RETRIEVAL_ATTEMPTS}
         scope = self._scope(state)
+        if state.get("retrieval_attempts", 0):
+            self._stage("Searching again with the key terms only")
+        else:
+            manuals = len(scope.revision_ids)
+            photo = " and comparing your photo with the figures" if state.get("images") else ""
+            self._stage(f"Searching {manuals} manual{'s' if manuals != 1 else ''}{photo}")
         evidence = self.retrieval.search_hybrid(
             query=state.get("search_query") or state.get("query", ""),
             access_groups=state.get("access_groups", []),
@@ -292,6 +321,7 @@ class WorkflowOrchestrator:
 
     def _broaden_node(self, state: AssistantState) -> dict[str, Any]:
         """Deterministic query relaxation: keep only technical codes and content terms."""
+        self._stage("No passage matched: relaxing the search")
         query = state.get("query", "")
         parts = extract_technical_identifiers(query) + sorted(content_terms(query))
         broadened = " ".join(parts)
@@ -305,6 +335,7 @@ class WorkflowOrchestrator:
         eq_id = state.get("equipment_id", "")
         if self._remaining(state) <= 0:
             return {"retrieved_evidence": [], "mcp_history": [], "mcp_open_tickets": []}
+        self._stage(f"Reading the maintenance history and open tickets of {eq_id}")
         scope = self._scope(state)
         evidence = self.retrieval.search_hybrid(
             query=state.get("query", ""),
@@ -322,6 +353,7 @@ class WorkflowOrchestrator:
 
     def _ticket_draft_node(self, state: AssistantState) -> dict[str, Any]:
         """Propose a ticket and issue a single-use approval token; nothing is created yet."""
+        self._stage("Drafting a ticket for your approval")
         query = state.get("query", "")
         eq_id = state.get("equipment_id", "")
         if "user_id" not in state or not eq_id:
@@ -378,8 +410,18 @@ class WorkflowOrchestrator:
         history = state.get("mcp_history", [])
         if not evidence and not history:
             # Nothing to ground an answer on: never let the model answer from its own knowledge.
+            self._stage("No passage of the manuals answers this")
             return {"final_response": NO_EVIDENCE_MESSAGE, "budget_tracker": tracker}
         tracker.increment()
+        if state.get("citation_report") is not None:
+            self._stage("Rewriting the answer: some citations did not check out")
+        else:
+            pages = sorted({e.page_number for e in evidence})
+            where = f" (p. {', '.join(map(str, pages[:6]))})" if pages else ""
+            source = f"{len(evidence)} passage{'s' if len(evidence) != 1 else ''}{where}"
+            if history:
+                source += f" and {len(history)} past intervention{'s' if len(history) != 1 else ''}"
+            self._stage(f"Writing the answer from {source}")
 
         query = state.get("query", "")
         evidence_context = self.retrieval.format_context(evidence, state.get("scope"))
@@ -468,6 +510,7 @@ class WorkflowOrchestrator:
         return result
 
     def _verify_node(self, state: AssistantState) -> dict[str, Any]:
+        self._stage("Checking every citation against the manuals")
         report = self.retrieval.verify_citations(
             state.get("final_response", ""), scope=state.get("scope")
         )
@@ -532,6 +575,10 @@ class WorkflowOrchestrator:
             # Models stayed busy until this request's deadline: fail fast, never hang.
             logger.warning("Models busy until deadline; request shed")
             return {**initial_state, "overloaded": True, "final_response": OVERLOADED_MESSAGE}
+        except QueryCancelledError:
+            # The user stopped it: end now, without an answer (the caller records it).
+            logger.info("Query stopped by the user")
+            return {**initial_state, "cancelled": True, "final_response": ""}
         except EmbeddingModelMismatchError as exc:
             # Deployment error (index embedded by other models): refuse clearly.
             logger.error("Embedding model mismatch: %s", exc)

@@ -79,10 +79,14 @@ Run a client:
 
 ```bash
 uv run uvicorn maintidoc.api.app:app --port 8000          # HTTP API  (docs: /docs)
-uv run streamlit run src/maintidoc/ui/app.py              # web UI    (login required)
+uv run streamlit run src/maintidoc/ui/app.py              # web UI    (needs the API; login required)
 uv run maintidoc mcp                                      # MCP server (stdio)
 uv run maintidoc purge                                    # retention policy (schedule nightly)
 ```
+
+The web UI is a client of the API (`MAINTIDOC_API_URL`, default `http://127.0.0.1:8000`): it
+loads no model and holds no secret, so the models (about 10 GB of RAM) are loaded once, by the
+API. Start the API first.
 
 Or run the API in Docker: `docker compose --env-file .env -f docker/docker-compose.yml --profile app up -d`.
 The `app` profile also starts `maintidoc-purge`, which applies the retention policy once a day

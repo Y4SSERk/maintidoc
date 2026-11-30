@@ -9,7 +9,7 @@ from maintidoc.domain.models import ElementType, MatchType, RetrievedElement
 from maintidoc.orchestration.graph import WorkflowOrchestrator
 from maintidoc.retrieval.citation import CitationVerifier
 from maintidoc.retrieval.fusion import reciprocal_rank_fusion
-from maintidoc.ui.app import load_visual_asset_bytes
+from maintidoc.ui.common import load_visual_asset_bytes
 
 
 def _rows(rows: list[dict]) -> list[dict]:
@@ -43,21 +43,21 @@ def _make_el(
 
 
 def test_load_visual_asset_bytes_resolves_and_handles_missing_assets() -> None:
-    """load_visual_asset_bytes uses MinIOStorageAdapter.object_exists + download_bytes."""
-    minio_ok = MagicMock()
-    minio_ok.object_exists.return_value = True
-    minio_ok.download_bytes.return_value = b"png-bytes"
-    data, err = load_visual_asset_bytes(minio_ok, "figures/SAN-MAN-001/1.1/FIG-04.png")
+    """load_visual_asset_bytes fetches the figure through the API (which checks access)."""
+    from maintidoc.ui.api_client import ApiError
+
+    api_ok = MagicMock()
+    api_ok.asset_image.return_value = b"png-bytes"
+    data, err = load_visual_asset_bytes(api_ok, "SAN-MAN-001", "FIG-04")
     assert data == b"png-bytes"
     assert err is None
-    minio_ok.download_bytes.assert_called_once_with("figures/SAN-MAN-001/1.1/FIG-04.png")
+    api_ok.asset_image.assert_called_once_with("SAN-MAN-001", "FIG-04")
 
-    minio_missing = MagicMock()
-    minio_missing.object_exists.return_value = False
-    data_m, err_m = load_visual_asset_bytes(minio_missing, "figures/SAN-MAN-001/1.1/FIG-99.png")
+    api_missing = MagicMock()
+    api_missing.asset_image.side_effect = ApiError(404, "Asset not found")
+    data_m, err_m = load_visual_asset_bytes(api_missing, "SAN-MAN-001", "FIG-99")
     assert data_m is None
-    assert err_m is not None and "missing from MinIO" in err_m
-    minio_missing.download_bytes.assert_not_called()
+    assert err_m is not None and "Asset not found" in err_m
 
 
 def test_rrf_deduplicates_identical_hashes_and_drops_empty_noise() -> None:
